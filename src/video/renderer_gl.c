@@ -1602,6 +1602,78 @@ void gpu_gl_display_transfer(GPU* gpu, u32 paddr, int yoffdst, bool scalex,
     glBindFramebuffer(GL_FRAMEBUFFER, gpu->curfb->fbo);
 }
 
+// A display transfer from a framebuffer into memory that is not a screen: done on the GPU into a
+// framebuffer at the destination, so a texture there (render to texture in load_texture) or a later
+// transfer from there finds the picture. Guest memory is not written.
+void gpu_gl_display_transfer_fb(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 win, u32 hin, u32 wout,
+                                u32 hout, u32 fmtout, u32 flags) {
+    static const u32 bpp[8] = {4, 3, 2, 2, 2, 4, 4, 4};
+    FBInfo* src = gpu_fbcache_find_within(gpu, srcpaddr);
+    if (!src || !wout || !hout || dstpaddr == srcpaddr) {
+        if (!src) lwarnonce("display transfer from %08x: no framebuffer there", srcpaddr);
+        return;
+    }
+    bool scalex = flags & 1, scaley = flags & 2, vflip = flags & 4;
+    int yoffsrc = (srcpaddr - src->color_paddr) / (src->color_Bpp * src->width);
+    (void) win;
+    (void) hin;
+
+    FBInfo* dst = LRU_load(gpu->fbs, dstpaddr);
+    if (dst == src) return;
+    if (dst->color_paddr != dstpaddr) {
+        dst->depth_paddr = 0;
+        dst->depth_fmt = 0;
+        dst->shadowMap = false;
+        dst->width = dst->height = 0;
+    }
+    dst->color_paddr = dstpaddr;
+    dst->color_fmt = fmtout & 7;
+    dst->color_Bpp = bpp[fmtout & 7];
+    glBindFramebuffer(GL_FRAMEBUFFER, dst->fbo);
+    if (dst->width != wout || dst->height < hout) {
+        dst->width = wout;
+        dst->height = hout;
+        glBindTexture(GL_TEXTURE_2D, dst->color_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wout * ctremu.videoscale, hout * ctremu.videoscale, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glBindTexture(GL_TEXTURE_2D, dst->depth_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, wout * ctremu.videoscale, hout * ctremu.videoscale, 0,
+                     GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->color_tex, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, dst->depth_tex, 0);
+        gls_textures_unknown();
+    }
+
+    // scissor test and color mask affect blit framebuffer; framebuffers are upside down in GL
+    gls_invalidate();
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(true, true, true, true);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src->fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst->fbo);
+
+    int sc = ctremu.videoscale;
+    int sw = wout << scalex, sh = hout << scaley;
+    int sy0 = (int) src->height - yoffsrc - sh;
+    if (sy0 < 0) sy0 = 0;
+    int sy1 = (int) src->height - yoffsrc;
+    int dy0 = (int) (dst->height - hout), dy1 = (int) dst->height;
+    glBlitFramebuffer(0, sy0 * sc, sw * sc, sy1 * sc, 0, (vflip ? dy1 : dy0) * sc, wout * sc,
+                      (vflip ? dy0 : dy1) * sc, GL_COLOR_BUFFER_BIT, scalex || scaley ? GL_LINEAR : GL_NEAREST);
+    // a format without alpha reads back as opaque
+    if (fmtout == 1 || fmtout == 2) {
+        glColorMask(false, false, false, true);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glColorMask(true, true, true, true);
+        gls_invalidate();
+    }
+    dst->dirty = true;
+
+    glBindFramebuffer(GL_FRAMEBUFFER, gpu->curfb->fbo);
+}
+
 void gpu_gl_render_lcd_fb(GPU* gpu, u32 paddr, u32 fmt, int screenid) {
     linfo("directly rendering lcd fb at %08x to screen %d", paddr, screenid);
 
@@ -1968,6 +2040,10 @@ void gpu_gl_clear_fb(GPU* gpu, u32 paddr, u32 endPaddr, u32 value, u32 datasz) {
     glColorMask(true, true, true, true);
     glDepthMask(true);
     glStencilMask(0xff);
+    // The fill repeats its pattern through memory: a 16-bit fill of 0xffff over a D24S8 buffer is
+    // depth 1.0 and stencil 0xff, not depth 0xffff (Scribblenauts Unlimited clears its depth that way,
+    // and read as 0.004 nothing behind it passed the depth test: no level, no characters).
+    u32 word = datasz == 2 ? (value & 0xffff) | (value & 0xffff) << 16 : datasz == 3 ? value & MASK(24) : value;
     bool foundDb = false;
     for (int i = 0; i < FB_MAX; i++) {
         if (gpu->fbs.d[i].color_paddr == paddr) {
@@ -2022,9 +2098,20 @@ void gpu_gl_clear_fb(GPU* gpu, u32 paddr, u32 endPaddr, u32 value, u32 datasz) {
             LRU_use(gpu->fbs, &gpu->fbs.d[i]);
             gpu->curfb = &gpu->fbs.d[i];
             glBindFramebuffer(GL_FRAMEBUFFER, gpu->fbs.d[i].fbo);
-            // todo handle depth formats
-            glClearDepth((value & MASK(24)) / (float) BIT(24));
-            glClearStencil(value >> 24);
+            switch (gpu->fbs.d[i].depth_fmt) {
+                case 0: // D16
+                    glClearDepth((word & 0xffff) / (double) 0xffff);
+                    glClearStencil(0);
+                    break;
+                case 3: // D24S8
+                    glClearDepth((word & MASK(24)) / (double) MASK(24));
+                    glClearStencil(word >> 24);
+                    break;
+                default: // D24
+                    glClearDepth((word & MASK(24)) / (double) MASK(24));
+                    glClearStencil(0);
+                    break;
+            }
             glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
             linfo("cleared depth buffer at %x of fb %d with value %x", paddr, i,
                   value);

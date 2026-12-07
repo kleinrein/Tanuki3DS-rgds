@@ -180,7 +180,8 @@ static u32 embedded(E3DS* s, KObject** e) {
         &v->cecd.cecinfo.hdr,     &v->y2r.transferend.hdr,  &v->ir.connection_status.hdr,
         &v->mic.event.hdr,        &v->cam.recvEvent.hdr,    &v->cam.vsyncEvent.hdr,
         &v->cam.errEvent.hdr,     &v->csnd.shmem.hdr,       &v->nfc.in_range.hdr,
-        &v->nfc.out_of_range.hdr,
+        &v->nfc.out_of_range.hdr, &v->ir.recv_event.hdr,    &v->ir.send_event.hdr,
+        &v->ir.rst_mem.hdr,       &v->ir.rst_event.hdr,
     };
     static_assert(countof(list) <= MAX_EMBEDDED);
     memcpy(e, list, sizeof list);
@@ -269,7 +270,7 @@ static const struct {
     PORT(csnd),    PORT(dsp),         PORT(errf),       PORT(frd),     PORT(fs),     PORT(fs_dir),
     PORT(fs_file), PORT(fs_selfncch), PORT(fs_sysfile), PORT(gsp_gpu), PORT(hid),    PORT(ir_user),
     PORT(ldr_ro),  PORT(mic),         PORT(nwm_uds),    PORT(ptm),     PORT(srv),    PORT(stub),
-    PORT(y2r),     PORT(nfc),
+    PORT(y2r),     PORT(nfc),         PORT(ir_rst),
 };
 
 void apt_resume_app(E3DS* s);
@@ -698,6 +699,25 @@ static void s_services(IO* io, E3DS* s) {
     S32(v->cam.dstAddr);
 
     S8(v->nfc.state);
+
+    S_OBJ(v->ir.shmem);
+    S32(v->ir.recv_size);
+    S32(v->ir.recv_count);
+    S8(v->ir.connected);
+    S8(v->ir.poll_ms);
+    S32(v->ir.poll_due);
+    S8(v->ir.rst_on);
+    S32(v->ir.rst_idx);
+    // ir:rst's page came with these fields: a state from before them freed it with the rest of
+    // memory (the free list is restored in PROC, before this), so it takes a page again
+    u8 rst_page = io->writing; // an older state leaves it 0
+    S8(rst_page);
+    if (!io->writing && !rst_page) {
+        v->ir.rst_mem.paddr = memory_physalloc(io->s, v->ir.rst_mem.size);
+        v->ir.shmem = nullptr;
+        v->ir.connected = false;
+        v->ir.rst_on = false;
+    }
 }
 
 static void s_bufinfo(IO* io, BufInfo* b) {

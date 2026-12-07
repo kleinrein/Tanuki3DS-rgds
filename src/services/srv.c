@@ -22,7 +22,8 @@ struct {
     SRV("ir:USER", ir_user), SRV("am:app", am),        SRV("frd:u", frd),
     SRV("ptm:u", ptm),       SRV("ptm:play", ptm),     SRV("ptm:sysm", ptm),
     SRV("boss:U", boss),     SRV("mic:u", mic),        SRV("cam:u", cam),
-    SRV("csnd:SND", csnd),   SRV("nfc:u", nfc),        SRV("nfc:m", nfc)
+    SRV("csnd:SND", csnd),   SRV("nfc:u", nfc),        SRV("nfc:m", nfc),
+    SRV("ir:rst", ir_rst)
 #undef SRV
 };
 
@@ -86,6 +87,12 @@ void services_init(E3DS* s) {
     srvobj_init(&s->services.y2r.transferend.hdr, KOT_EVENT);
 
     srvobj_init(&s->services.ir.connection_status.hdr, KOT_EVENT);
+    srvobj_init(&s->services.ir.recv_event.hdr, KOT_EVENT);
+    srvobj_init(&s->services.ir.send_event.hdr, KOT_EVENT);
+    srvobj_init(&s->services.ir.rst_event.hdr, KOT_EVENT);
+    srvobj_init(&s->services.ir.rst_mem.hdr, KOT_SHAREDMEM);
+    s->services.ir.rst_mem.size = 0x1000;
+    sharedmem_alloc(s, &s->services.ir.rst_mem);
 
     srvobj_init(&s->services.mic.event.hdr, KOT_EVENT);
 

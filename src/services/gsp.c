@@ -279,7 +279,10 @@ void gsp_handle_command(E3DS* s) {
                 }
             }
 
-            if (!found) {
+            if (!found && !lineartotiled) {
+                gpu_display_transfer_fb(&s->gpu, vaddr_to_paddr(addrin), vaddr_to_paddr(addrout), win, hin,
+                                        wout, hout, fmtout, scalex | scaley << 1 | vflip << 2);
+            } else if (!found) {
                 // scuffed sw display transfer for virtual console
                 if (lineartotiled) {
                     lwarnonce("linear to tiled display transfer fmt %d",

@@ -108,6 +108,11 @@ void emulator_init() {
     ctremu.ubershader = false;
 
     save_config();
+
+    // per game, after the save so the shared ctremu.ini keeps its own value: SPIKE_HASHTEX=1 compares
+    // every texture's bytes at each command list, for games whose CPU rewrites textures without a
+    // flush (Scribblenauts Unlimited decodes its cinematics into three 8-bit planes that way)
+    if (getenv("SPIKE_HASHTEX")) ctremu.hashTextures = atoi(getenv("SPIKE_HASHTEX")) != 0;
 }
 
 void emulator_quit() {

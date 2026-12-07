@@ -122,6 +122,8 @@ KThread* thread_create(E3DS* s, u32 entrypoint, u32 stacktop, u32 priority,
                        u32 arg, s32 processorID);
 void thread_ready(E3DS* s, KThread* t);
 void thread_reschedule(E3DS* s);
+s64 thread_core_slice(E3DS* s, s64 cycles);
+void thread_share_cores(E3DS* s);
 
 void thread_sleep(E3DS* s, KThread* t, s64 timeout);
 void thread_wakeup_timeout(E3DS* s, KThread* t);

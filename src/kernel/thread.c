@@ -106,6 +106,67 @@ void thread_ready(E3DS* s, KThread* t) {
     }
 }
 
+// All cores run on one here, so a thread made for the system core can wait in a loop (no svc) for a thread of the
+// application core that, behind it in priority, then never runs (Donkey Kong Country Returns 3D). One that has run
+// CORE_RUN without a pause while an application core thread was ready stays behind those for CORE_YIELD.
+#define CORE_RUN NS_TO_CYCLES(500'000)
+#define CORE_YIELD NS_TO_CYCLES(4'000'000)
+static KThread* core_yielding;
+static u64 core_yield_until;
+static bool core_switched; // since the last look, so the thread running now has not run a whole slice
+static u64 core_since;
+
+static bool thread_yields(E3DS* s, KThread* t) {
+    // (the length check: a loaded state can set the clock back)
+    return t == core_yielding && t->cpu > 0 && s->sched.now < core_yield_until &&
+           core_yield_until - s->sched.now <= CORE_YIELD;
+}
+
+// the next thread to run: a yielding one only if there is no application core thread
+static KThread* thread_first_ready(E3DS* s) {
+    KThread* first = s->readylist.next;
+    if (first == &s->readylist || !thread_yields(s, first)) return first;
+    for (KThread* t = first->next; t != &s->readylist; t = t->next) {
+        if (t->cpu == 0) return t;
+    }
+    return first;
+}
+
+// The longest the cpu may run before thread_share_cores looks again.
+s64 thread_core_slice(E3DS* s, s64 cycles) {
+    KThread* cur = CUR_THREAD;
+    if (cur && (cur->cpu > 0 || core_yielding) && cycles > (s64) CORE_RUN) return CORE_RUN;
+    return cycles;
+}
+
+void thread_share_cores(E3DS* s) {
+    KThread* cur = CUR_THREAD;
+    if (!cur || (cur->cpu == 0 && !core_yielding)) return;
+    if (core_switched || s->sched.now < core_since) {
+        core_switched = false;
+        core_since = s->sched.now;
+    }
+    bool handover = false;
+    if (cur->cpu == 0) {
+        // its turn again: the priorities decide
+        handover = s->sched.now >= core_yield_until;
+        if (handover) core_yielding = nullptr;
+    } else if (s->sched.now - core_since >= CORE_RUN) {
+        for (KThread* t = s->readylist.next; t != &s->readylist; t = t->next) {
+            if (t->cpu == 0) handover = true;
+        }
+        if (handover) {
+            core_yielding = cur;
+            core_yield_until = s->sched.now + CORE_YIELD;
+        }
+    }
+    if (handover) {
+        e3ds_save_context(s);
+        thread_reschedule(s);
+        e3ds_restore_context(s);
+    }
+}
+
 void thread_reschedule(E3DS* s) {
     KThread* cur = CUR_THREAD;
     KThread* next;
@@ -117,24 +178,27 @@ void thread_reschedule(E3DS* s) {
 
     // find the next thread
     if (cur && cur->state == THRD_RUNNING) {
-        if (s->readylist.next == &s->readylist) {
+        KThread* first = thread_first_ready(s);
+        if (first == &s->readylist) {
             // no other threads are ready so dont switch
             next = cur;
         } else {
             // only switch to a new thread if its priority is
             // higher than the current thread
-            if (s->readylist.next->priority < CUR_THREAD->priority) {
-                next = s->readylist.next;
+            if (thread_yields(s, cur) ? first->cpu == 0
+                                      : first->priority < CUR_THREAD->priority && !thread_yields(s, first)) {
+                next = first;
             } else {
                 next = cur;
             }
         }
     } else {
-        if (s->readylist.next == &s->readylist) {
+        KThread* first = thread_first_ready(s);
+        if (first == &s->readylist) {
             // no more threads are ready right now
             next = nullptr;
         } else {
-            next = s->readylist.next;
+            next = first;
         }
     }
 
@@ -158,6 +222,7 @@ void thread_reschedule(E3DS* s) {
         s->cpu.halt = true;
     }
 
+    core_switched = true;
     if (cur) s->process.handles[0]->refcount--;
     s->process.handles[0] = &next->hdr;
     if (next) s->process.handles[0]->refcount++;
@@ -187,6 +252,7 @@ void thread_sleep(E3DS* s, KThread* t, s64 timeout) {
         return;
     }
 
+    if (t == core_yielding) core_yielding = nullptr; // it does wait
     t->state = THRD_SLEEP;
     if (timeout > 0) {
         add_event(&s->sched, (SchedulerCallback) thread_wakeup_timeout, t,
@@ -238,6 +304,7 @@ void thread_kill(E3DS* s, KThread* t) {
     if (t->state == THRD_DEAD) return;
 
     linfo("killing thread %d", t->id);
+    if (t == core_yielding) core_yielding = nullptr;
 
     s->process.allocTls &= ~BIT((t->tls - TLS_BASE) / TLS_SIZE);
 

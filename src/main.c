@@ -751,17 +751,27 @@ static bool spike_touch(int* tx, int* ty) {
     return true;
 }
 
-static void spike_evdev(PadState* btn, int* cx, int* cy) {
+// the stick's position as -1..1 with the pad's own deadzone widened to a fifth
+static float spike_axis(int v, const struct input_absinfo* a) {
+    if (a->maximum <= a->minimum) return 0;
+    float f = (v - (a->minimum + a->maximum) / 2.f) / ((a->maximum - a->minimum) / 2.f);
+    return f > -0.2f && f < 0.2f ? 0 : f;
+}
+
+// zl/zr and the right stick (rx, ry with up positive) feed the C-stick and the Circle Pad Pro
+static void spike_evdev(PadState* btn, int* cx, int* cy, bool* zl, bool* zr, int* rx, int* ry) {
     static int pad = -2, home = -1, held, quit_frames;
     static u32 keys;
-    static int ax, ay, hx, hy;
-    static struct input_absinfo ix, iy;
+    static int ax, ay, hx, hy, arx, ary;
+    static struct input_absinfo ix, iy, irx, iry;
     if (pad == -2) {
         pad = spike_open_input("retrogame_joypad");
         home = spike_open_input("adc-keys-home");
         if (pad >= 0) {
             ioctl(pad, EVIOCGABS(ABS_X), &ix);
             ioctl(pad, EVIOCGABS(ABS_Y), &iy);
+            ioctl(pad, EVIOCGABS(ABS_RX), &irx);
+            ioctl(pad, EVIOCGABS(ABS_RY), &iry);
         }
         fprintf(stderr, "spike pad fd %d home fd %d\n", pad, home);
     }
@@ -782,6 +792,8 @@ static void spike_evdev(PadState* btn, int* cx, int* cy) {
                 case BTN_DPAD_DOWN: bit = 9; break;
                 case BTN_DPAD_LEFT: bit = 10; break;
                 case BTN_DPAD_RIGHT: bit = 11; break;
+                case BTN_TL2: bit = 12; break;
+                case BTN_TR2: bit = 13; break;
             }
             if (bit >= 0) keys = ev.value ? keys | BIT(bit) : keys & ~BIT(bit);
         } else if (ev.type == EV_ABS) {
@@ -789,6 +801,8 @@ static void spike_evdev(PadState* btn, int* cx, int* cy) {
             if (ev.code == ABS_Y) ay = ev.value;
             if (ev.code == ABS_HAT0X) hx = ev.value;
             if (ev.code == ABS_HAT0Y) hy = ev.value;
+            if (ev.code == ABS_RX) arx = ev.value;
+            if (ev.code == ABS_RY) ary = ev.value;
         }
     }
     while (home >= 0 && read(home, &ev, sizeof ev) == sizeof ev) {
@@ -807,16 +821,14 @@ static void spike_evdev(PadState* btn, int* cx, int* cy) {
     btn->down |= (keys >> 9 & 1) | (hy > 0);
     btn->left |= (keys >> 10 & 1) | (hx < 0);
     btn->right |= (keys >> 11 & 1) | (hx > 0);
-    if (ix.maximum > ix.minimum) {
-        float x = (ax - (ix.minimum + ix.maximum) / 2.f) / ((ix.maximum - ix.minimum) / 2.f);
-        if (x > -0.2f && x < 0.2f) x = 0;
-        if (abs((int) (x * INT16_MAX)) > abs(*cx)) *cx = x * INT16_MAX;
-    }
-    if (iy.maximum > iy.minimum) {
-        float y = (ay - (iy.minimum + iy.maximum) / 2.f) / ((iy.maximum - iy.minimum) / 2.f);
-        if (y > -0.2f && y < 0.2f) y = 0;
-        if (abs((int) (y * INT16_MAX)) > abs(*cy)) *cy = -y * INT16_MAX;
-    }
+    *zl |= keys >> 12 & 1;
+    *zr |= keys >> 13 & 1;
+    int x = spike_axis(ax, &ix) * INT16_MAX, y = -spike_axis(ay, &iy) * INT16_MAX;
+    if (abs(x) > abs(*cx)) *cx = x;
+    if (abs(y) > abs(*cy)) *cy = y;
+    x = spike_axis(arx, &irx) * INT16_MAX, y = -spike_axis(ary, &iry) * INT16_MAX;
+    if (abs(x) > abs(*rx)) *rx = x;
+    if (abs(y) > abs(*ry)) *ry = y;
     if (btn->select && btn->start) {
         if (++quit_frames > 60 && !rgds_bridge_on()) ctremu.running = false;
     } else {
@@ -833,6 +845,10 @@ void update_input() {
     PadState btn = {};
     int cx = 0;
     int cy = 0;
+    // the second stick and ZL/ZR, for a game that asks for them (services/ir.c)
+    bool zl = false, zr = false;
+    int rx = 0, ry = 0;
+    bool second_stick = ir_in_use(&ctremu.system);
 
     if (!ctremu.freecam_enable) {
         btn.a = keys[ctremu.inputmap.kb.a];
@@ -934,17 +950,25 @@ void update_input() {
         int y = -SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_LEFTY);
         if (abs(y) > abs(cy)) cy = y;
 
+        // the triggers are L and R and the right stick the D-pad, unless the game takes ZL/ZR
+        // and the C-stick
         int tl = SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
-        if (tl > INT16_MAX / 10) btn.l = 1;
         int tr = SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
-        if (tr > INT16_MAX / 10) btn.r = 1;
-
-        int rx = SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
-        int ry = SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
-        if (rx > INT16_MAX / 2) btn.right = 1;
-        if (rx < -INT16_MAX / 2) btn.left = 1;
-        if (ry > INT16_MAX / 2) btn.down = 1;
-        if (ry < -INT16_MAX / 2) btn.up = 1;
+        int sx = SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTX);
+        int sy = SDL_GetGamepadAxis(g_gamepad, SDL_GAMEPAD_AXIS_RIGHTY);
+        if (second_stick) {
+            zl |= tl > INT16_MAX / 10;
+            zr |= tr > INT16_MAX / 10;
+            if (abs(sx) > INT16_MAX / 5) rx = sx;
+            if (abs(sy) > INT16_MAX / 5) ry = -sy;
+        } else {
+            if (tl > INT16_MAX / 10) btn.l = 1;
+            if (tr > INT16_MAX / 10) btn.r = 1;
+            if (sx > INT16_MAX / 2) btn.right = 1;
+            if (sx < -INT16_MAX / 2) btn.left = 1;
+            if (sy > INT16_MAX / 2) btn.down = 1;
+            if (sy < -INT16_MAX / 2) btn.up = 1;
+        }
     }
 
     {
@@ -963,10 +987,17 @@ void update_input() {
             if (!strcmp(k, "RIGHT")) btn.right = 1;
             if (!strcmp(k, "UP")) btn.up = 1;
             if (!strcmp(k, "DOWN")) btn.down = 1;
+            if (!strcmp(k, "ZL")) zl = true;
+            if (!strcmp(k, "ZR")) zr = true;
+            if (!strcmp(k, "CLEFT")) rx = -INT16_MAX;
+            if (!strcmp(k, "CRIGHT")) rx = INT16_MAX;
+            if (!strcmp(k, "CUP")) ry = INT16_MAX;
+            if (!strcmp(k, "CDOWN")) ry = -INT16_MAX;
         }
     }
 
-    spike_evdev(&btn, &cx, &cy);
+    spike_evdev(&btn, &cx, &cy, &zl, &zr, &rx, &ry);
+    ir_update(&ctremu.system, zl, zr, btn.r, rx, ry);
 
     btn.cup = cy > INT16_MAX / 2;
     btn.cdown = cy < INT16_MIN / 2;
@@ -1402,6 +1433,12 @@ int main(int argc, char** argv) {
                 rgds_bridge_autoload();
                 uistate.menubar = !ctremu.initialized;
             } else {
+                // no window to say it in, and the game list behind it has no way out on the handheld's buttons
+                if (rgds_bridge_on()) {
+                    fprintf(stderr, "rgds bridge: the game did not load, returning home\n");
+                    fflush(nullptr);
+                    _exit(1);
+                }
                 SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Tanuki3DS",
                                          "ROM loading failed", g_window);
                 ctremu.pause = true;

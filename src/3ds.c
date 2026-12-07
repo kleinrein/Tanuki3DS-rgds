@@ -125,8 +125,9 @@ void e3ds_run_frame(E3DS* s) {
                 s64 cycles =
                     FIFO_peek(s->sched.event_queue).time - s->sched.now;
                 if (cycles <= 0) break;
-                s->sched.now += cpu_run(s, cycles);
+                s->sched.now += cpu_run(s, thread_core_slice(s, cycles));
                 if (s->cpu.halt) break;
+                thread_share_cores(s);
             }
         }
         e3ds_save_context(s);

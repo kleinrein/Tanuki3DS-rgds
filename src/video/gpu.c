@@ -35,6 +35,7 @@ enum {
     GW_INVAL,
     GW_REHASH,
     GW_TRANSFER,
+    GW_TRANSFER_FB,
     GW_LCD,
     GW_TEXCOPY,
     GW_CLEAR,
@@ -314,6 +315,10 @@ static void* gw_main(void* arg) {
                 } else if (a[5] == 0) {
                     atomic_fetch_add(&g_w.lost, 1);
                 }
+                break;
+            case GW_TRANSFER_FB:
+                // never skipped: what it makes is read later as a texture or a screen's source
+                gpu_gl_display_transfer_fb(gpu, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
                 break;
             case GW_LCD:
                 gpu_gl_render_lcd_fb(gpu, a[0], a[1], a[2]);
@@ -1075,6 +1080,17 @@ void gpu_display_transfer(GPU* gpu, u32 paddr, int yoff, bool scalex,
         return;
     }
     gpu_gl_display_transfer(gpu, paddr, yoff, scalex, scaley, vflip, screenid);
+}
+
+// A display transfer into memory that is not a screen (Scribblenauts Unlimited draws its level and
+// characters this way: a framebuffer copied, converted and scaled into buffers the game draws from).
+void gpu_display_transfer_fb(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 win, u32 hin, u32 wout,
+                             u32 hout, u32 fmtout, u32 flags) {
+    if (g_w.on) {
+        gw_push(GW_TRANSFER_FB, srcpaddr, dstpaddr, win, hin, wout, hout, fmtout, flags);
+        return;
+    }
+    gpu_gl_display_transfer_fb(gpu, srcpaddr, dstpaddr, win, hin, wout, hout, fmtout, flags);
 }
 
 void gpu_render_lcd_fb(GPU* gpu, u32 paddr, u32 fmt, int screenid) {

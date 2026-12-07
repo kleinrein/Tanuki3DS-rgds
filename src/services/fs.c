@@ -9,6 +9,17 @@
 #include "kernel/loader.h"
 #include "unicode.h"
 
+// The file service writes into memory without the cpu's cache, so the GPU sees the new bytes with no
+// flush from the game: textures read from a file into linear or video memory must be looked at again
+// (Scribblenauts Unlimited loads its pictures straight into texture memory, and its menus,
+// cinematics and characters stayed as the first, empty upload).
+static void fs_read_into(E3DS* s, u32 vaddr, u32 n) {
+    if (!n) return;
+    if ((vaddr >= LINEAR_HEAP_BASE && vaddr < LINEAR_HEAP_BASE + FCRAM_SIZE) ||
+        (vaddr >= VRAM_VBASE && vaddr < VRAM_VBASE + VRAM_SIZE))
+        gpu_invalidate_range(&s->gpu, vaddr_to_paddr(vaddr), n);
+}
+
 #ifdef _WIN32
 #define mkdir(path, ...) mkdir(path)
 #define fseek(a, b, c) _fseeki64(a, b, c)
@@ -590,6 +601,7 @@ DECL_PORT_ARG(fs_selfncch, base) {
             fseek(s->romimage.fp, base + offset, SEEK_SET);
 
             cmdbuf[2] = fread(data, 1, size, s->romimage.fp);
+            fs_read_into(s, cmdbuf[5], cmdbuf[2]);
             break;
         }
         case 0x0808: {
@@ -736,6 +748,7 @@ DECL_PORT_ARG(fs_file, fd) {
             cmdbuf[1] = 0;
             fseek(fp, offset, SEEK_SET);
             cmdbuf[2] = fread(data, 1, size, fp);
+            fs_read_into(s, cmdbuf[5], cmdbuf[2]);
             break;
         }
         case 0x0803: {

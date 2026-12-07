@@ -279,20 +279,28 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
                 case DSPFMT_ADPCM: {
                     // https://github.com/Thealexbarney/DspTool/blob/master/dsptool/decode.c
 
-                    u8* src = PTR(buf->paddr);
+                    // spike: an odd address starts inside an 8 byte block,
+                    // after its index byte (a loop start: Donkey Kong Country
+                    // Returns 3D). Taking that byte for an index turned the
+                    // music into noise
+                    u32 skip = buf->paddr & 1 ? buf->paddr & 7 : 0;
+                    u8* src = PTR(buf->paddr - skip);
+                    u32 blockPos = skip ? (skip - 1) * 2 : 0;
+                    if (skip && buf->pos == 0) buf->adpcm.indexScale = *src;
                     // get back to where we were in the buffer
                     // i am assuming play pos does not count the index bytes
                     // as samples
-                    src += (buf->pos / 14) * 8;
-                    if (buf->pos % 14 > 0) {
-                        src += 1 + (buf->pos % 14) / 2;
+                    blockPos += buf->pos;
+                    src += (blockPos / 14) * 8;
+                    if (blockPos % 14 > 0 || (skip && buf->pos == 0)) {
+                        src += 1 + (blockPos % 14) / 2;
                     }
 
                     auto coeffs = m->input_adpcm_coeffs[ch];
 
                     for (int s = 0; s < bufRem; s++) {
                         // every 14 samples there is a new index
-                        if (buf->pos % 14 == 0) {
+                        if (blockPos++ % 14 == 0 && !(skip && buf->pos == 0)) {
                             buf->adpcm.indexScale = *src++;
                         }
 
