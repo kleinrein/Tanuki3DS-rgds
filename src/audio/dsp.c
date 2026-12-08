@@ -169,9 +169,56 @@ void refill_bufs(DSP* dsp, int ch, DSPInputConfig* cfg) {
     }
 }
 
-void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
+// spike: what the DSP keeps per channel between frames, after Citra/Azahar's HLE (source.cpp,
+// interpolate.cpp, filter.cpp). Not in save states: a load starts these from silence.
+//  - the resampler's two last input samples and its position between them (24 fractional bits), so a
+//    rate other than 1 steps on smoothly from frame to frame. Before, every 160-sample frame was
+//    stretched on its own with the rate's fraction thrown away: a seam each 4.9 ms (a 205 Hz buzz) and
+//    the sound played slightly off speed;
+//  - the gains of the last frame, ramped to new ones across a frame instead of stepping (zipper clicks);
+//  - the simple and biquad filter histories.
+#define DSP_FONE (1ull << 24)
+typedef struct {
+    s16 prev[2], cur[2];
+    u64 fpos;
+    float gain[3][4];
+    bool gain_set;
+    s16 sy1[2];
+    s16 bx1[2], bx2[2], by1[2], by2[2];
+} DSPChnState;
+static DSPChnState g_chn[DSP_CHANNELS];
+static bool g_dsp_gui_hist = true;
+
+static void chn_state_reset(int ch) {
+    g_chn[ch] = (DSPChnState) {};
+    // two samples are pulled before the first output, so it starts on the first input sample
+    g_chn[ch].fpos = 2 * DSP_FONE;
+}
+
+static inline s16 clamp16i(s32 v) {
+    return v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v;
+}
+
+// the history the buffer was queued with, for the restart of a looping ADPCM buffer
+static bool cfg_adpcm_of(DSPInputConfig* cfg, u16 id, ADPCMData* out) {
+    if (id == cfg->buf_id) {
+        if (!cfg->flags.adpcm_dirty) return false;
+        *out = cfg->buf_adpcm;
+        return true;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (cfg->bufs[i].id != id) continue;
+        if (!cfg->bufs[i].adpcm_dirty) return false;
+        *out = cfg->bufs[i].adpcm;
+        return true;
+    }
+    return false;
+}
+
+void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*bus)[FRAME_SAMPLES][4]) {
     auto cfg = &m->input_cfg[ch];
     auto stat = &m->input_status[ch];
+    DSPChnState* st = &g_chn[ch];
 
     stat->sync_count = cfg->sync_count;
 
@@ -187,31 +234,41 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
         cfg->dirty_flags &= ~(DIRTY_RESET | DIRTY_PARTIAL_RESET);
         linfo("ch%d reset", ch);
         reset_chn(dsp, ch, stat);
+        chn_state_reset(ch);
     }
 
     stat->active = cfg->active;
 
-    // spike: the rate comes from game memory; MK7 hands over 0 now and then. Zero
-    // samples made the interpolation read lsamples[nSamples - 1] = 4 GiB past the
-    // stack (segfault), so clamp the rate and play nothing for that frame
+    s16 frame[FRAME_SAMPLES][2] = {};
+    bool playing = false;
+
+    // spike: the rate comes from game memory; MK7 hands over 0 now and then (a
+    // segfault once), so clamp it and play nothing for such a frame
     float rate = cfg->rate;
     if (!(rate >= 0)) rate = 0; // NaN and negatives
     if (rate > 64) rate = 64;
-    u32 nSamples = FRAME_SAMPLES * rate;
+    u64 step = (u64) (rate * DSP_FONE);
 
-    s16 lsamples[nSamples ? nSamples : 1] = {};
-    s16 rsamples[nSamples ? nSamples : 1] = {};
-    u32 curSample = 0;
-
-    s32 lframe[FRAME_SAMPLES] = {};
-    s32 rframe[FRAME_SAMPLES] = {};
-
-    if (!stat->active || !nSamples) goto dsp_ch_end;
+    if (!stat->active) {
+        if (st->fpos != 2 * DSP_FONE || st->gain_set) chn_state_reset(ch);
+        goto dsp_ch_end;
+    }
+    if (!step) goto dsp_ch_end;
 
     update_bufs(dsp, ch, cfg);
     refill_bufs(dsp, ch, cfg);
 
     if (!dsp->bufQueues[ch].size) goto dsp_ch_end;
+    playing = true;
+    { // the sample arrays below are sized at run time, so no goto may jump past them
+
+    // input samples the frame pulls: one each time the position passes a whole sample, up to the last
+    // output; what the last step carries over is pulled next frame
+    u32 nSamples = (st->fpos + (FRAME_SAMPLES - 1) * step) >> 24;
+
+    s16 lsamples[nSamples ? nSamples : 1];
+    s16 rsamples[nSamples ? nSamples : 1];
+    u32 curSample = 0;
 
     u32 rem = nSamples;
     while (rem > 0) {
@@ -228,6 +285,10 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
 
         if (!buf->paddr) {
             lwarn("null audio buffer");
+            memset(&lsamples[curSample], 0, bufRem * sizeof(s16));
+            memset(&rsamples[curSample], 0, bufRem * sizeof(s16));
+            curSample += bufRem;
+            buf->pos += bufRem;
         } else if (cfg->format.num_chan == 2) {
             switch (cfg->format.codec) {
                 case DSPFMT_PCM16: {
@@ -241,17 +302,22 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
                     break;
                 }
                 case DSPFMT_PCM8: {
+                    // spike: 8-bit samples are the top byte of a 16-bit one (were played 256x too quiet)
                     s8(*src)[2] = PTR(buf->paddr);
                     for (int s = 0; s < bufRem; s++) {
-                        lsamples[curSample] = src[buf->pos][0];
-                        rsamples[curSample] = src[buf->pos][1];
+                        lsamples[curSample] = src[buf->pos][0] * 256;
+                        rsamples[curSample] = src[buf->pos][1] * 256;
                         curSample++;
                         buf->pos++;
                     }
                     break;
                 }
-                case DSPFMT_ADPCM:
+                default:
                     lwarn("stereo adpcm?");
+                    memset(&lsamples[curSample], 0, bufRem * sizeof(s16));
+                    memset(&rsamples[curSample], 0, bufRem * sizeof(s16));
+                    curSample += bufRem;
+                    buf->pos += bufRem;
             }
         } else {
             switch (cfg->format.codec) {
@@ -269,8 +335,8 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
                 case DSPFMT_PCM8: {
                     s8* src = PTR(buf->paddr);
                     for (int s = 0; s < bufRem; s++) {
-                        lsamples[curSample] = src[buf->pos];
-                        rsamples[curSample] = src[buf->pos];
+                        lsamples[curSample] = src[buf->pos] * 256;
+                        rsamples[curSample] = src[buf->pos] * 256;
                         curSample++;
                         buf->pos++;
                     }
@@ -332,22 +398,42 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
                     }
                     break;
                 }
+                default:
+                    memset(&lsamples[curSample], 0, bufRem * sizeof(s16));
+                    memset(&rsamples[curSample], 0, bufRem * sizeof(s16));
+                    curSample += bufRem;
+                    buf->pos += bufRem;
             }
         }
 
         rem -= bufRem;
 
-        if (buf->pos == buf->len) {
+        if (buf->pos >= buf->len) {
             stat->prev_buf = buf->id;
             if (buf->looping) {
                 buf->pos = 0;
+                // spike: a loop starts again from the history it was queued with (Citra's
+                // DequeueBuffer), not from where the decoder ended
+                ADPCMData a;
+                if (cfg->format.codec == DSPFMT_ADPCM && cfg_adpcm_of(cfg, buf->id, &a)) {
+                    buf->adpcm.history[0] = a.history[0];
+                    buf->adpcm.history[1] = a.history[1];
+                }
             } else {
                 BufInfo b;
                 FIFO_pop(dsp->bufQueues[ch], b);
-                if (dsp->bufQueues[ch].size)
+                // spike: the next buffer goes on from this one's decoder state only when it brings
+                // none of its own
+                if (dsp->bufQueues[ch].size &&
+                    !FIFO_peek(dsp->bufQueues[ch]).adpcm_dirty)
                     FIFO_peek(dsp->bufQueues[ch]).adpcm = b.adpcm;
             }
         }
+    }
+    // the data ran out inside the frame: the rest is silence
+    for (; curSample < nSamples; curSample++) {
+        lsamples[curSample] = 0;
+        rsamples[curSample] = 0;
     }
 
     if (dsp->bufQueues[ch].size) {
@@ -358,48 +444,108 @@ void dsp_process_chn(DSP* dsp, DSPMemory* m, int ch, s32 (*mixer)[2]) {
         reset_chn(dsp, ch, stat);
     }
 
-    // attempt to interpolate samples
+    // resample: linear between the last two input samples (polyphase is played as linear, as in
+    // Citra), nearest takes the earlier one
+    {
+        u32 in = 0;
+        u64 fpos = st->fpos;
+        bool nearest = cfg->interp_mode == DSPINTRP_NEAREST;
+        for (int s = 0; s < FRAME_SAMPLES; s++) {
+            while (fpos >= DSP_FONE) {
+                st->prev[0] = st->cur[0];
+                st->prev[1] = st->cur[1];
+                st->cur[0] = lsamples[in];
+                st->cur[1] = rsamples[in];
+                in++;
+                fpos -= DSP_FONE;
+            }
+            if (nearest) {
+                frame[s][0] = st->prev[0];
+                frame[s][1] = st->prev[1];
+            } else {
+                s64 frac = fpos;
+                s32 d0 = clamp16i(st->cur[0] - st->prev[0]);
+                s32 d1 = clamp16i(st->cur[1] - st->prev[1]);
+                frame[s][0] = st->prev[0] + (s16) ((frac * d0) >> 24);
+                frame[s][1] = st->prev[1] + (s16) ((frac * d1) >> 24);
+            }
+            fpos += step;
+        }
+        st->fpos = fpos;
+    }
 
-    for (int s = 0; s < FRAME_SAMPLES; s++) {
-        float pos = (float) s * nSamples / FRAME_SAMPLES;
-        if (pos < 0) pos = 0;
-        if (pos >= nSamples) pos = nSamples - 1;
-        switch (cfg->interp_mode) {
-            case DSPINTRP_NEAREST:
-                lframe[s] = lsamples[(int) pos];
-                rframe[s] = rsamples[(int) pos];
-                break;
-            case DSPINTRP_LINEAR:
-            case DSPINTRP_POLYPHASE: {
-                float frac = pos - (int) pos;
-                int pos0 = (int) pos;
-                int pos1 = (int) pos + 1;
-                if (pos1 >= nSamples) pos1 = nSamples - 1;
-                lframe[s] = lsamples[pos0] * (1 - frac) + lsamples[pos1] * frac;
-                rframe[s] = rsamples[pos0] * (1 - frac) + rsamples[pos1] * frac;
-                break;
+    // per-source filters, simple then biquad (filter.cpp)
+    if (cfg->filter & 1) {
+        s32 b0 = cfg->simple_filter[0], a1 = cfg->simple_filter[1];
+        for (int s = 0; s < FRAME_SAMPLES; s++) {
+            for (int i = 0; i < 2; i++) {
+                s16 y = clamp16i((b0 * frame[s][i] + a1 * st->sy1[i]) >> 15);
+                st->sy1[i] = y;
+                frame[s][i] = y;
             }
         }
+    } else {
+        st->sy1[0] = st->sy1[1] = 0;
+    }
+    if (cfg->filter & 2) {
+        s32 a2 = cfg->biquad_filter[0], a1 = cfg->biquad_filter[1], b2 = cfg->biquad_filter[2],
+            b1 = cfg->biquad_filter[3], b0 = cfg->biquad_filter[4];
+        for (int s = 0; s < FRAME_SAMPLES; s++) {
+            for (int i = 0; i < 2; i++) {
+                s16 x = frame[s][i];
+                s16 y = clamp16i((b0 * x + b1 * st->bx1[i] + b2 * st->bx2[i] + a1 * st->by1[i] +
+                                  a2 * st->by2[i]) >>
+                                 14);
+                st->bx2[i] = st->bx1[i];
+                st->bx1[i] = x;
+                st->by2[i] = st->by1[i];
+                st->by1[i] = y;
+                frame[s][i] = y;
+            }
+        }
+    } else {
+        memset(st->bx1, 0, sizeof st->bx1 * 4);
     }
 
-    // dsp does 4-channel mixing instead of just 2
-
-    for (int s = 0; s < FRAME_SAMPLES; s++) {
-        lframe[s] *= cfg->mix[0][0];
-        rframe[s] *= cfg->mix[0][1];
+    // into the three intermediate mixes, four channels each (front L/R, rear L/R), gains ramped
+    // across the frame when they changed (source.cpp MixInto)
+    if (!(g_dsp_chn_disable & BIT(ch))) {
+        for (int b = 0; b < 3; b++) {
+            float g1[4], g0[4];
+            bool any = false, ramp = false;
+            for (int c = 0; c < 4; c++) {
+                g1[c] = cfg->mix[b][c];
+                if (!(g1[c] == g1[c]) || g1[c] > 64 || g1[c] < -64) g1[c] = 0;
+                g0[c] = st->gain_set ? st->gain[b][c] : g1[c];
+                if (g0[c] != g1[c]) ramp = true;
+                if (g0[c] != 0 || g1[c] != 0) any = true;
+                st->gain[b][c] = g1[c];
+            }
+            if (!any) continue;
+            // one pass per channel with a gain, stepping the ramp instead of working it out per sample
+            for (int c = 0; c < 4; c++) {
+                if (g0[c] == 0 && g1[c] == 0) continue;
+                int side = c & 1;
+                if (!ramp) {
+                    float g = g1[c];
+                    for (int s = 0; s < FRAME_SAMPLES; s++) bus[b][s][c] += (s32) (g * frame[s][side]);
+                } else {
+                    float g = g0[c], dg = (g1[c] - g0[c]) * (1.f / (FRAME_SAMPLES - 1));
+                    for (int s = 0; s < FRAME_SAMPLES; s++, g += dg)
+                        bus[b][s][c] += (s32) (g * frame[s][side]);
+                }
+            }
+        }
+        st->gain_set = true;
     }
-
-    if (g_dsp_chn_disable & BIT(ch)) goto dsp_ch_end;
-
-    for (int s = 0; s < FRAME_SAMPLES; s++) {
-        mixer[s][0] += lframe[s];
-        mixer[s][1] += rframe[s];
     }
 
 dsp_ch_end:
-    for (int s = 0; s < FRAME_SAMPLES; s++) {
-        FIFO_push(g_dsp_chn_hist[ch][0], lframe[s]);
-        FIFO_push(g_dsp_chn_hist[ch][1], rframe[s]);
+    if (g_dsp_gui_hist) {
+        for (int s = 0; s < FRAME_SAMPLES; s++) {
+            FIFO_push(g_dsp_chn_hist[ch][0], playing ? frame[s][0] : 0);
+            FIFO_push(g_dsp_chn_hist[ch][1], playing ? frame[s][1] : 0);
+        }
     }
 
     // this bit is extremely important
@@ -424,32 +570,72 @@ s16 clamp16(s32 in) {
 }
 
 void dsp_process_frame(DSP* dsp) {
+    static bool init;
+    if (!init) {
+        init = true;
+        // the per-channel sample history is only for the debugger's plots
+        g_dsp_gui_hist = !getenv("SPIKE_NOGUI");
+        for (int i = 0; i < DSP_CHANNELS; i++) chn_state_reset(i);
+    }
 
     auto m = get_curr_bank(dsp);
 
     linfo("frame count=%d", m->frame_count);
 
-    // interleaved stereo
-    s32 mixer[FRAME_SAMPLES][2] = {};
+    // the three intermediate mixes: 0 is the main one, 1 and 2 the aux buses (mixers.cpp)
+    static s32 bus[3][FRAME_SAMPLES][4];
+    memset(bus, 0, sizeof bus);
 
     for (int i = 0; i < 24; i++) {
-        dsp_process_chn(dsp, m, i, mixer);
+        dsp_process_chn(dsp, m, i, bus);
     }
 
-    // presumably we are supposed to do things here too
+    // an aux bus the game takes for its own effects is handed over in the intermediate samples
+    // (s32 pcm32[4][160] for each bus), and what the game put back there is mixed in instead; an
+    // aux bus not taken goes straight to the output at its return volume. Before, both aux buses
+    // and the rear channels were dropped, so sound routed there was missing
+    s32(*inter)[4][FRAME_SAMPLES] = (void*) &m->intermediate_samples;
+    for (int a = 0; a < 2; a++) {
+        if (!m->master_cfg.aux_bus_enable[a]) continue;
+        static s32 ret[FRAME_SAMPLES][4];
+        for (int s = 0; s < FRAME_SAMPLES; s++)
+            for (int c = 0; c < 4; c++) ret[s][c] = inter[a][c][s];
+        for (int s = 0; s < FRAME_SAMPLES; s++)
+            for (int c = 0; c < 4; c++) inter[a][c][s] = bus[a + 1][s][c];
+        memcpy(bus[a + 1], ret, sizeof ret);
+    }
 
-    for (int s = 0; s < FRAME_SAMPLES; s++) {
-        mixer[s][0] *= m->master_cfg.master_vol;
-        mixer[s][1] *= m->master_cfg.master_vol;
+    float vol[3] = {m->master_cfg.master_vol, m->master_cfg.aux_vol[0], m->master_cfg.aux_vol[1]};
+    for (int b = 0; b < 3; b++)
+        if (!(vol[b] == vol[b]) || vol[b] > 64 || vol[b] < 0) vol[b] = 0;
+    // the output format counts only once the game has set it (its dirty bit): stereo until then
+    static bool mono;
+    if (m->master_cfg.flags & BIT(26)) mono = m->master_cfg.output_mode == 0;
 
-        FIFO_push(g_dsp_hist[0], mixer[s][0]);
-        FIFO_push(g_dsp_hist[1], mixer[s][1]);
+    float mixer[FRAME_SAMPLES][2] = {};
+    for (int b = 0; b < 3; b++) {
+        if (vol[b] == 0) continue;
+        for (int s = 0; s < FRAME_SAMPLES; s++) {
+            float l = vol[b] * (float) (bus[b][s][0] + bus[b][s][2]);
+            float r = vol[b] * (float) (bus[b][s][1] + bus[b][s][3]);
+            if (mono) l = r = (l + r) * 0.5f;
+            mixer[s][0] += l;
+            mixer[s][1] += r;
+        }
+    }
+
+    if (g_dsp_gui_hist) {
+        for (int s = 0; s < FRAME_SAMPLES; s++) {
+            FIFO_push(g_dsp_hist[0], mixer[s][0]);
+            FIFO_push(g_dsp_hist[1], mixer[s][1]);
+        }
     }
 
     s16 final[FRAME_SAMPLES][2];
+    float uv = ctremu.volume / 100.f;
     for (int s = 0; s < FRAME_SAMPLES; s++) {
-        final[s][0] = soft_limit(mixer[s][0] * (ctremu.volume / 100.f));
-        final[s][1] = soft_limit(mixer[s][1] * (ctremu.volume / 100.f));
+        final[s][0] = soft_limit(mixer[s][0] * uv);
+        final[s][1] = soft_limit(mixer[s][1] * uv);
     }
 
     if (ctremu.audio_cb) ctremu.audio_cb(final, FRAME_SAMPLES);
@@ -459,5 +645,6 @@ void dsp_reset(DSP* dsp) {
     dsp->audio_pipe_pos = 0;
     for (int i = 0; i < DSP_CHANNELS; i++) {
         FIFO_clear(dsp->bufQueues[i]);
+        chn_state_reset(i);
     }
 }

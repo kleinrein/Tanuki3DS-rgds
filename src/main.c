@@ -1146,6 +1146,7 @@ void update_cam() {
 }
 
 static volatile Uint64 spike_post_gap;
+static float g_audio_target_ms = 60; // the sound queue's goal, raised after it nearly ran dry
 static void SDLCALL spike_postmix(void* user, const SDL_AudioSpec* spec, float* buffer, int buflen) {
     static FILE* f;
     static int tried;
@@ -1627,7 +1628,7 @@ int main(int argc, char** argv) {
                             "progwait %.0f progs %d/%d jit %d/%d ms %.1f max %.1f "
                             "pre %d/%d ms %.1f arena %.1f swaps %.1f+%.1f %.1f+%.1f lost %d "
                             "texdiff %d tiles %d ms %.0f new/stale/rehash %d/%d/%d "
-                            "pt %d/%d/%d gap %.0f flips %d/%d/%d lit %d gpu %.1f glcalls %d/%d relaid %d disp %d/%d/%d uber %d\n",
+                            "pt %d/%d/%d gap %.0f flips %d/%d/%d lit %d gpu %.1f glcalls %d/%d relaid %d disp %d/%d/%d uber %d aqt %.0f\n",
                             busy / n, present / n, wait / n, copies, wraps,
                             gpu_worker_drawn(), n, g_lut_misses, gpu_worker_transfers(),
                             g_draws / (n ? n : 1), g_tex_creates, g_tex_partial,
@@ -1652,7 +1653,7 @@ int main(int argc, char** argv) {
                             g_gpu_n ? g_gpu_ns / 1e6 / g_gpu_n : 0.0,
                             g_gls_calls - g_gls_skipped, g_gls_calls, g_draws_relaid,
                             g_jit_dispatches / (n ? n : 1), g_jit_disp_c / (n ? n : 1),
-                            g_jit_disp_evict / (n ? n : 1), g_uber_draws);
+                            g_jit_disp_evict / (n ? n : 1), g_uber_draws, g_audio_target_ms);
                     g_jit_dispatches = g_jit_disp_c = g_jit_disp_evict = 0;
                     g_uber_draws = 0;
                     g_gls_calls = g_gls_skipped = 0;
@@ -1711,7 +1712,28 @@ int main(int argc, char** argv) {
             float queued = SDL_GetAudioStreamQueued(g_audio) / 4;
             if (queue_avg < 0) queue_avg = queued;
             queue_avg += (queued - queue_avg) * 0.02f;
-            const float target = SAMPLE_RATE * 0.06f;
+            // spike: 60 ms of sound queued, more after it nearly ran dry. A scene load or a game
+            // that loads while it plays (Scribblenauts making a new object) stalls the main thread
+            // 45-90 ms, longer than the queue: the device then plays silence, a crackle. After
+            // such a stall the target goes up 30 ms (to 150 ms at most) and comes back down by
+            // 5 ms a second once the game has been steady for 10 s
+            float target_ms = g_audio_target_ms;
+            static int steady_frames, since_raise, running_frames;
+            Uint64 boost = 0;
+            bool low = queued < SAMPLE_RATE * 0.01f;
+            if (ctremu.initialized && ++running_frames > 300 && low && since_raise > 60 && target_ms < 150) {
+                target_ms += 30;
+                if (target_ms > 150) target_ms = 150;
+                since_raise = 0;
+                // the extra sound comes from running 30 ms of frames at once (the queue is dry
+                // already), not from playing slower, which a 3% lower pitch would make audible
+                boost = 30 * SDL_NS_PER_MS;
+            }
+            since_raise++;
+            steady_frames = low ? 0 : steady_frames + 1;
+            if (steady_frames > 600 && target_ms > 60 && steady_frames % 12 == 0) target_ms -= 1;
+            g_audio_target_ms = target_ms;
+            const float target = SAMPLE_RATE * target_ms / 1000.f;
             static int ratio_wait;
             if (++ratio_wait >= 15) {
                 ratio_wait = 0;
@@ -1741,6 +1763,7 @@ int main(int argc, char** argv) {
             } else if (next_frame > now) {
                 SDL_DelayPrecise(next_frame - now);
             }
+            next_frame -= boost;
         } else {
             if (ctremu.audiosync && !ctremu.mute && ctremu.initialized &&
                 SDL_GetAudioStreamQueued(g_audio) != 0) {
