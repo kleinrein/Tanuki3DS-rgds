@@ -222,7 +222,13 @@ void rasSeal(rasBlock* ctx) {
     ras_arena_cur = (u8*) (((uintptr_t) ctx->curr + 15) & ~(uintptr_t) 15);
 }
 
+void rasReleaseSymbols(rasBlock* ctx) {
+    while (ctx->symbols) LISTPOP(ctx->symbols);
+}
+
 void rasDestroy(rasBlock* ctx) {
+    while (ctx->patches) LISTPOP(ctx->patches);
+    rasReleaseSymbols(ctx);
     if (!ctx->inarena) jit_free(ctx->code, ctx->size);
 
     free(ctx);

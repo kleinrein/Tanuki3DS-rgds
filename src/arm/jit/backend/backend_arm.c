@@ -139,6 +139,10 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
 
     u32 jmptarget = -1;
 
+#ifdef JIT_FASTMEM
+    // Direct loads and stores use x28, including VFP transfers. No callback pool.
+    rasLabel lldf32 = nullptr, lldf64 = nullptr, lstf32 = nullptr, lstf64 = nullptr;
+#else
     // callback address literal pool
     LABEL(lld8);
     LABEL(lld16);
@@ -150,6 +154,7 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
     LABEL(lldf64);
     LABEL(lstf32);
     LABEL(lstf64);
+#endif
 
     // label for END_LOOP (jump to the same the block)
     LABEL(looplabel);
@@ -934,11 +939,11 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
                 lastflags = 0;
 
                 LDRX(R0, CPU(cycles));
-                SUBX(R0, R0, inst.cycles);
+                // STR and the optional ADD to SP preserve NZCV for the exit test.
+                SUBSX(R0, R0, inst.cycles);
                 STRX(R0, CPU(cycles));
 
                 if (inst.opcode == IR_END_LOOP) {
-                    CMPX(R0, 0);
                     BGT(looplabel);
                 }
 
@@ -948,14 +953,14 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
                 if (inst.opcode == IR_END_LINK) {
                     LABEL(nolink);
                     LABEL(linkaddr);
-                    CMPX(R0, 0);
                     BLE(nolink);
+                    size_t site = rasGetSize(backend->code);
                     LDRLX(IP0, linkaddr);
                     BR(IP0);
                     ALIGN(8);
                     L(linkaddr);
                     LABEL(linklabel);
-                    ArmLinkPatch p = {linklabel, inst.op1, inst.op2};
+                    ArmLinkPatch p = {linklabel, inst.op1, inst.op2, site};
                     Vec_push(backend->links, p);
                     DWORD(linklabel);
                     L(nolink);
@@ -968,7 +973,6 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
                     // which C applies to the register file before the next block
                     LABEL(icmiss);
                     LABEL(ictab);
-                    CMPX(R0, 0);
                     BLE(icmiss);
                     LDR(R1, CPU(r[15]));
                     LDR(R2, CPU(cpsr));
@@ -1005,6 +1009,7 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
         STOREDST();
     }
 
+#ifndef JIT_FASTMEM
     ALIGN(8);
     L(lld8);
     DWORD(LNEW(cpu->read8));
@@ -1026,6 +1031,7 @@ ArmCodeBackend* backend_arm_generate_code(IRBlock* ir, RegAllocation* regalloc,
     DWORD(LNEW(cpu->writef32));
     L(lstf64);
     DWORD(LNEW(cpu->writef64));
+#endif
 
     return backend;
 }
@@ -1362,7 +1368,20 @@ void backend_arm_patch_links(JITBlock* block) {
         Vec_push(linkblock->linkingblocks,
                  ((BlockLocation) {block->attrs, block->start_addr}));
     }
+    // Resolve the literal loads first. A nearby target can use B imm26 in
+    // place of LDR + BR. Keep the original sequence for distant mappings.
+    // Both paths retain the incoming link above for invalidation.
+    rasApplyAllPatches(backend->code);
+    for (int i = 0; i < backend->links.size; i++) {
+        ArmLinkPatch p = backend->links.d[i];
+        u32* site = (u32*) ((u8*) rasGetCode(backend->code) + p.site);
+        uintptr_t target = (uintptr_t) rasGetLabelAddr(backend->code, p.lab);
+        intptr_t delta = (intptr_t) (target - (uintptr_t) site);
+        if (delta >= -(1 << 27) && delta < (1 << 27) && !(delta & 3))
+            *site = 0x14000000u | ((u32) (delta / 4) & 0x03ffffffu);
+    }
     rasReady(backend->code);
+    rasReleaseSymbols(backend->code);
     Vec_free(backend->links);
 }
 

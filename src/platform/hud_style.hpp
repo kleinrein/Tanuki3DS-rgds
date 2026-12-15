@@ -304,14 +304,15 @@ inline bool fps(unsigned char* pixels, double rate, bool) {
 // the panels dark for seconds): a card in the middle of the panel with a turning arc, the launcher's spinner. `tick`
 // moves the arc on; the caller redraws about ten times a second.
 inline bool preparing(unsigned char* pixels, int tick) {
-    if (!ready()) return false;
     Canvas canvas{pixels};
     auto& p = palette();
+    // Standalone launches have no font atlas. Keep the animated indicator.
+    const bool text = ready();
     const std::string label = word("RGDS_HUD_PREPARING", "Preparing graphics\u2026");
-    const float tw = font().width(20, label), w = 24 + 28 + 14 + tw + 26, h = 60;
+    const float h = 60, w = text ? 24 + 28 + 14 + font().width(20, label) + 26 : h;
     const float x = std::round((640 - w) / 2), y = std::round((480 - h) / 2);
     canvas.card(x, y, w, h, 30);
-    const float cx = x + 24 + 14, cy = y + h / 2, radius = 11, weight = 3.2f;
+    const float cx = x + (text ? 38 : 30), cy = y + h / 2, radius = 11, weight = 3.2f;
     // the arc's start, kept in [0, 2pi): fmod of a negative angle stays negative, which filled the whole ring once
     // the tick had passed about 5pi (three seconds in) and the arc looked frozen
     const float pi = 3.14159265f, start = std::fmod(tick * 0.55f, 2 * pi);
@@ -326,7 +327,7 @@ inline bool preparing(unsigned char* pixels, int tick) {
     };
     ring(p.line, false);
     ring(p.accent, true);
-    canvas.text(label, x + 24 + 28 + 14, int(y) + 17, 20, p.ink);
+    if (text) canvas.text(label, x + 24 + 28 + 14, int(y) + 17, 20, p.ink);
     return true;
 }
 

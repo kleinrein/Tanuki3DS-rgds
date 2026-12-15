@@ -20,19 +20,19 @@ static inline u64 gpu_hash_sw_shader(ShaderUnit* shu) {
 }
 
 static inline u64 gpu_hash_hw_shader(GPU* gpu) {
-    // we need to hash the shader code, entrypoint, outmap_mask, and outmap
-    XXH3_state_t* xxst = XXH3_createState();
+    // Operand descriptors select swizzles and masks in the decompiled GLSL.
+    XXH3_state_t state;
+    XXH3_state_t* xxst = &state;
     XXH3_64bits_reset(xxst);
     XXH3_64bits_update(xxst, gpu->vsh.progdata, sizeof gpu->vsh.progdata);
+    XXH3_64bits_update(xxst, gpu->vsh.opdescs, sizeof gpu->vsh.opdescs);
     XXH3_64bits_update(xxst, &gpu->regs.vsh.entrypoint,
                        sizeof gpu->regs.vsh.entrypoint);
     XXH3_64bits_update(xxst, &gpu->regs.vsh.outmap_mask,
                        sizeof gpu->regs.vsh.outmap_mask);
     XXH3_64bits_update(xxst, gpu->regs.raster.sh_outmap,
                        sizeof gpu->regs.raster.sh_outmap);
-    u64 hash = XXH3_64bits_digest(xxst);
-    XXH3_freeState(xxst);
-    return hash;
+    return XXH3_64bits_digest(xxst);
 }
 
 static inline u64 gpu_hash_fs(FragConfig* fcfg) {

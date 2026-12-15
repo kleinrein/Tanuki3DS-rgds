@@ -455,7 +455,9 @@ static void present_preparing() {
     if (ctremu.pause || getenv("SPIKE_NOPREPARING")) return;
     Uint64 now = SDL_GetTicksNS(), last = g_pt.last ? g_pt.last : g_pt.started;
     if (now - last < 500 * SDL_NS_PER_MS) return;
-    if (atomic_load(&g_pt.presented) > 0 && atomic_load(&g_prog_waiting) == 0) return;
+    // The stats window clears presented every half second. Only the timestamp
+    // tells us reliably whether the game has ever produced a picture.
+    if (g_pt.last && atomic_load(&g_prog_waiting) == 0) return;
     g_pt.prep_tick++;
     for (int panel = 0; panel < 2; panel++) {
         SDL_Window* window = panel ? g_window2 : g_window;
@@ -1217,7 +1219,15 @@ int main(int argc, char** argv) {
     freopen("ctremu.log", "w", stdout);
 #endif
 
+    // The handheld's exFAT clusters dwarf most individual shader objects.
+    // Use Mesa's bounded database and keep explicit cache choices intact.
+    if (getenv("SPIKE_PANELS") && !getenv("MESA_DISK_CACHE_MULTI_FILE") &&
+        !getenv("MESA_DISK_CACHE_SINGLE_FILE"))
+        setenv("MESA_DISK_CACHE_DATABASE", "true", 0);
+
     emulator_init();
+    // Build the requested presentation shader once, before the first swap.
+    if (getenv("SPIKE_PANELS")) ctremu.outputfilter = rgds_bridge_filter();
     // spike: the internal resolution per game, from the launcher (RGDS_3DS_SCALE=1..4); the ini's
     // VideoScale otherwise
     if (getenv("RGDS_3DS_SCALE")) {
@@ -1519,7 +1529,7 @@ int main(int argc, char** argv) {
         bool menu_held = rgds_bridge_tick();
         if (menu_held) gpu_worker_start_frame(&ctremu.system.gpu);
 
-        // the shader warm step holds the game until its programs are built (renderer_gl.c)
+        // Linked programs can still require a blocking warm-up (renderer_gl.c).
         extern bool gpu_gl_warming(void);
         bool warming = gpu_gl_warming();
         if (!ctremu.pause && !menu_held && !warming) {
@@ -1606,7 +1616,7 @@ int main(int argc, char** argv) {
             char* wintitle;
             asprintf(&wintitle, "Tanuki3DS %s | %s | %.2lf FPS, %.3lf ms",
                      EMUVERSION, ctremu.system.romimage.name, fps,
-                     avg_frame_time / avg_frame_time_ct);
+                     avg_frame_time_ct ? avg_frame_time / avg_frame_time_ct : 0.0);
             SDL_SetWindowTitle(g_window, wintitle);
             {
                 char stamp[16];
@@ -1753,9 +1763,11 @@ int main(int argc, char** argv) {
                     listed = true;
                     jit_list_start(ctremu.romfilenoext);
                 }
-                Uint64 tnow = SDL_GetTicksNS();
-                if (next_frame > tnow + 2 * SDL_NS_PER_MS && !rgds_bridge_busy()) {
-                    jit_list_step(&ctremu.system.cpu, next_frame - tnow - 2 * SDL_NS_PER_MS);
+                now = SDL_GetTicksNS();
+                if (next_frame > now + 2 * SDL_NS_PER_MS && !rgds_bridge_busy()) {
+                    jit_list_step(&ctremu.system.cpu, next_frame - now - 2 * SDL_NS_PER_MS);
+                    // Compilation spent part (sometimes all) of the remaining interval.
+                    now = SDL_GetTicksNS();
                 }
             }
             if (next_frame + 100 * SDL_NS_PER_MS < now || next_frame > now + 2 * frame_ticks) {

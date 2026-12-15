@@ -119,8 +119,9 @@ void gpu_vbo_layout(const GPURegs* regs, int vbo, VboLayout* out);
 void gpu_gl_frame_fence();
 extern u32 g_vstream_presents;
 extern volatile int g_draw_dump;
-extern int g_lut_misses, g_tex_creates, g_tex_partial, g_draws, g_links, g_tex_same, g_tex_changed, g_tex_again;
-extern u64 g_ns_shaders, g_ns_compile, g_ns_textures, g_ns_progwait;
+extern int g_lut_misses, g_tex_creates, g_tex_partial, g_draws, g_tex_same, g_tex_changed, g_tex_again;
+extern _Atomic u64 g_ns_shaders, g_ns_compile;
+extern u64 g_ns_textures, g_ns_progwait;
 extern _Atomic int g_prog_waiting;
 extern int g_tex_diffs, g_tex_difftiles, g_tex_new, g_tex_stalefull, g_tex_rehashfull, g_draws_lit, g_gls_skipped, g_gls_calls, g_draws_relaid;
 extern u64 g_ns_texdiff;
@@ -132,7 +133,7 @@ void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao);
 void gpu_gl_present_done(const int sets[2]);
 extern u64 g_gpu_ns;
 extern int g_gpu_n;
-extern int g_prog_ready, g_prog_total;
+extern _Atomic int g_links, g_prog_ready, g_prog_total;
 void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap);
 
 #endif

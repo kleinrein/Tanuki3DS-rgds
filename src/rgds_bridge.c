@@ -242,7 +242,7 @@ static void pass_build(int id, int screen, bool sharp) {
     // the 3DS screens lie on their side in their textures: the presets see them upright
     const char* sample_sharp =
         "vec4 rgds_sample(vec2 uv){vec2 t=vec2(1.0-uv.y,1.0-uv.x)*vec2(textureSize(u_texture,0));"
-        "vec2 scale=ceil(1.0/fwidth(t));vec2 f=fract(t);"
+        "vec2 scale=max(vec2(1.0),1.0/fwidth(t));vec2 f=fract(t);"
         "f=clamp(f*scale,0.0,0.5)+clamp((f-1.0)*scale+0.5,0.0,0.5);"
         "return texture(u_texture,(floor(t)+f)/vec2(textureSize(u_texture,0)));}\n";
     const char* sample_plain = "vec4 rgds_sample(vec2 uv){return texture(u_texture,vec2(1.0-uv.y,1.0-uv.x));}\n";
@@ -849,7 +849,7 @@ void rgds_bridge_preparing(int panel, int tick) {
     if (tick != g.prep_tick) {
         g.prep_tick = tick;
         g.prep_ok = rgds_hud_preparing(g.prep_pixels, tick);
-        if (tick == 1) fprintf(stderr, "preparing card: %s\n", g.prep_ok ? "drawn" : "no font, dark panels only");
+        if (tick == 1) fprintf(stderr, "preparing card: %s\n", g.prep_ok ? "drawn" : "unavailable");
         if (g.prep_ok) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 640, 480, GL_RGBA, GL_UNSIGNED_BYTE, g.prep_pixels);
     }
     if (!g.prep_ok) return;

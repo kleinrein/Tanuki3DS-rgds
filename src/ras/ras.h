@@ -60,7 +60,10 @@ size_t rasArenaUsed();
 void rasArenaReset();
 void rasDestroy(rasBlock* ctx);
 
+void rasApplyAllPatches(rasBlock* ctx);
 void rasReady(rasBlock* ctx);
+// Only after the last patch and label lookup. Shader JITs keep entry labels live.
+void rasReleaseSymbols(rasBlock* ctx);
 void* rasGetCode(rasBlock* ctx);
 size_t rasGetSize(rasBlock* ctx);
 

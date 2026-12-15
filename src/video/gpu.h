@@ -109,6 +109,7 @@ typedef struct _GPU {
         alignas(16) fvec4 floatuniform[96];
     } gsh, vsh;
 
+    bool hw_vs_dirty; // software shader dispatch consumes vsh.code_dirty independently
     bool vsh_uniform_dirty; // for hw vertex shaders
 
     fvec4 fixattrs[16];

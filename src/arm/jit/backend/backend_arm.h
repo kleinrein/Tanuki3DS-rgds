@@ -10,6 +10,7 @@
 typedef struct {
     rasLabel lab;
     u32 attrs, addr;
+    size_t site;
 } ArmLinkPatch;
 
 typedef struct {

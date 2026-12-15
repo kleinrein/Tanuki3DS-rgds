@@ -664,19 +664,20 @@ void gpu_write_internalreg(GPU* gpu, u16 id, u32 param, u32 mask) {
             gpu->gsh.opdescs[gpu->regs.gsh.opdescs_idx++ % SHADER_OPDESC_SIZE] =
                 param;
             break;
+        case GPUREG(vsh.outmap_mask):
         case GPUREG(vsh.entrypoint):
         case GPUREG(raster.sh_outmap[0])... GPUREG(raster.sh_outmap[6]):
             // entrypoint and outmap both affect the decompiled vs
-            gpu->vsh.code_dirty = true;
+            gpu->hw_vs_dirty = gpu->vsh.code_dirty = true;
             break;
         case GPUREG(vsh.codetrans_data[0])... GPUREG(vsh.codetrans_data[8]):
-            gpu->vsh.code_dirty = true;
+            gpu->hw_vs_dirty = gpu->vsh.code_dirty = true;
             gpu->vsh
                 .progdata[gpu->regs.vsh.codetrans_idx++ % SHADER_CODE_SIZE] =
                 param;
             break;
         case GPUREG(vsh.opdescs_data[0])... GPUREG(vsh.opdescs_data[8]):
-            gpu->vsh.code_dirty = true;
+            gpu->hw_vs_dirty = gpu->vsh.code_dirty = true;
             gpu->vsh.opdescs[gpu->regs.vsh.opdescs_idx++ % SHADER_OPDESC_SIZE] =
                 param;
             break;

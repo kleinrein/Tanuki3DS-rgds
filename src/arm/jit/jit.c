@@ -187,6 +187,13 @@ void jit_list_step(ArmCore* cpu, u64 budget_ns) {
     int blocks0 = g_jit_blocks;
     g_jl.preloading = true;
     while (g_jl.pos < g_jl.n && now - t0 < budget_ns) {
+        // Cached and unmapped entries skip the clock check after compilation.
+        // Bound the time spent rescanning a long list of these as well.
+        if (!(g_jl.pos & 127)) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            now = ts.tv_sec * 1000000000ull + ts.tv_nsec;
+            if (now - t0 >= budget_ns) break;
+        }
         JitListEnt e = g_jl.d[g_jl.pos++];
         u32 attrs = e.attrs_len & 0xff;
         u32 hi = e.addr >> 16, lo = (e.addr & 0xffff) >> 1;

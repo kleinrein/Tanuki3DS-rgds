@@ -54,7 +54,9 @@ void gpu_gl_frame_fence() {
     g_frame_fence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 }
 static size_t stream_put(GLenum target, const void* data, size_t size, size_t align) {
-    glBindBuffer(target, g_stream);
+    // Uniform draws bind the range by name. Only attribute pointers need
+    // the generic buffer binding, since writes go through the persistent map.
+    if (target == GL_ARRAY_BUFFER) glBindBuffer(target, g_stream);
     size_t off = (g_stream_off + align - 1) & ~(align - 1);
     if (off + size > STREAM_SIZE) {
         fprintf(stderr, "spike ubo ring wrap\n");
@@ -429,11 +431,12 @@ void render_gl_main(GLState* state) {
     if (gpu_gl_panel_ground && gpu_gl_panel_ground()) glUseProgram(state->main_program);
 
     for (int i = 0; i < 2; i++) {
+        if (!ctremu.screens[i].w || !ctremu.screens[i].h) continue;
         glViewport(ctremu.screens[i].x,
                    ctremu.windowH - ctremu.screens[i].y - ctremu.screens[i].h,
                    ctremu.screens[i].w, ctremu.screens[i].h);
         glBindTexture(GL_TEXTURE_2D, state->screentex[i]);
-        if (ctremu.screens[i].w && gpu_gl_screen_pass && gpu_gl_screen_pass(i)) {
+        if (gpu_gl_screen_pass && gpu_gl_screen_pass(i)) {
             glUseProgram(state->main_program);
             glBindVertexArray(state->main_vao);
             continue;
@@ -646,10 +649,11 @@ void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao) {
         }
     }
     for (int i = 0; i < 2; i++) {
+        if (!ctremu.screens[i].w || !ctremu.screens[i].h) continue;
         glViewport(ctremu.screens[i].x, ctremu.windowH - ctremu.screens[i].y - ctremu.screens[i].h,
                    ctremu.screens[i].w, ctremu.screens[i].h);
         glBindTexture(GL_TEXTURE_2D, g_pset_tex[sets[i]][i]);
-        if (ctremu.screens[i].w && gpu_gl_screen_pass && gpu_gl_screen_pass(i)) {
+        if (gpu_gl_screen_pass && gpu_gl_screen_pass(i)) {
             glUseProgram(state->main_program);
             glBindVertexArray(vao);
             continue;
@@ -681,7 +685,7 @@ void renderer_gl_update_freecam(GLState* state) {
     }
 }
 
-u64 g_ns_compile;
+_Atomic u64 g_ns_compile;
 static GLuint compile_shader(GLuint type, char* source) {
     struct timespec ts0, ts1;
     clock_gettime(CLOCK_MONOTONIC, &ts0);
@@ -706,8 +710,9 @@ GLuint compile_shader_real(GLuint type, char* source) {
     return sh;
 }
 
-int g_links;
-u64 g_ns_shaders, g_ns_textures;
+_Atomic int g_links;
+_Atomic u64 g_ns_shaders;
+u64 g_ns_textures;
 static u64 diag_now() {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -802,7 +807,8 @@ void (*gpu_gl_helper_bind)(void);
 u64 g_ns_progwait;
 // draws held for a program still being built; the present thread shows "Preparing graphics" meanwhile
 _Atomic int g_prog_waiting;
-int g_prog_ready, g_prog_total, g_prog_cold;
+_Atomic int g_prog_ready, g_prog_total;
+int g_prog_cold;
 
 static struct {
     ProgSrc* vsrc[PROG_BUCKETS];
@@ -814,8 +820,9 @@ static struct {
     pthread_mutex_t lock;
     pthread_cond_t wake, done;
     ProgEnt** hot;
-    int nhot, caphot;
-    ProgEnt** warm; // uber programs: built first
+    _Atomic int nhot; // also sampled by the renderer for the fallback shader
+    int caphot;
+    ProgEnt** warm; // fallback programs, lower priority with separate stages
     int nwarm, capwarm;
     ProgEnt** cold;
     int ncold, coldpos;
@@ -1003,13 +1010,15 @@ built:;
 // update every program of a game links from scratch (about 270 ms each on the
 // Mali-G52): 3D Land froze 25 s in its first level, Mario Kart 7 showed 27 s of
 // black. When the driver differs from the one the game's list was last built
-// with (or the cache folder is empty), the game is held behind the "Preparing
-// graphics" card until every listed program is built, on the helper thread and
-// two more contexts side by side. The stamp is written once that is done.
+// with, rebuild on the helper and up to two extra contexts. Separate stages
+// let boot and compilation overlap. A draw can always promote its own program.
+// The older linked path still needs the full warm-up before starting the game.
+// Stamp only after all builders have finished the list.
 // SPIKE_NOWARM=1 skips it, SPIKE_WARMALWAYS=1 forces it (for timing).
 bool (*gpu_gl_warm_bind)(int i);
 int gpu_gl_warm_contexts;
 static _Atomic bool g_warming;
+static bool g_background_warm;
 static int g_pb_building;
 static u64 g_warm_t0;
 static char* g_warm_path;
@@ -1035,7 +1044,7 @@ static bool warm_cache_empty() {
 static void warm_check_done() {
     if (!atomic_load(&g_warming) || g_pb_building || g_pb.coldpos < g_pb.ncold) return;
     if (!atomic_exchange(&g_warming, false)) return;
-    atomic_fetch_sub(&g_prog_waiting, 1);
+    if (!g_background_warm) atomic_fetch_sub(&g_prog_waiting, 1);
     pthread_cond_broadcast(&g_pb.wake); // the warm contexts' threads end
     FILE* f = fopen(g_warm_path, "w");
     if (f) {
@@ -1048,12 +1057,17 @@ static void warm_check_done() {
 
 // the main loop holds the game's frames while this is true
 bool gpu_gl_warming() {
-    if (!atomic_load(&g_warming)) return false;
+    if (!atomic_load(&g_warming) || g_background_warm) return false;
     if (diag_now() - g_warm_t0 > WARM_MAX_NS) {
         // never hold a game for good: the rest builds as the game asks for it
-        fprintf(stderr, "spike warm step: gave up after %d of %d programs\n", g_pb.coldpos,
-                g_pb.ncold);
-        if (atomic_exchange(&g_warming, false)) atomic_fetch_sub(&g_prog_waiting, 1);
+        pthread_mutex_lock(&g_pb.lock);
+        if (atomic_exchange(&g_warming, false)) {
+            fprintf(stderr, "spike warm step: gave up after %d of %d programs\n",
+                    g_pb.coldpos, g_pb.ncold);
+            atomic_fetch_sub(&g_prog_waiting, 1);
+            pthread_cond_broadcast(&g_pb.wake);
+        }
+        pthread_mutex_unlock(&g_pb.lock);
         return false;
     }
     return true;
@@ -1067,7 +1081,7 @@ static void* prog_helper(void* arg) {
         CPU_SET(1, &set);
         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
     }
-    if (idx == 0) setpriority(PRIO_PROCESS, syscall(SYS_gettid), 5);
+    if (idx == 0 || g_background_warm) setpriority(PRIO_PROCESS, syscall(SYS_gettid), 5);
     char name[16];
     snprintf(name, sizeof name, idx ? "ctremu:warm%d" : "ctremu:prog", idx);
     pthread_setname_np(pthread_self(), name);
@@ -1078,29 +1092,22 @@ static void* prog_helper(void* arg) {
         ProgEnt* e = nullptr;
         while (!e) {
             bool warm = atomic_load(&g_warming);
-            if (warm && g_pb.coldpos < g_pb.ncold) {
-                // the warm step: the game is held until the list is built
-                e = g_pb.cold[g_pb.coldpos++];
-            } else if (idx > 0) {
-                // warm contexts help only during the warm step
-                if (!warm) {
-                    pthread_mutex_unlock(&g_pb.lock);
-                    return nullptr;
-                }
-                pthread_cond_wait(&g_pb.wake, &g_pb.lock);
-                continue;
-            } else if (g_pb.nwarm) {
-                // uber programs first: one of them frees every draw of its vertex
-                // shader from waiting, where an exact program frees one material
-                e = g_pb.warm[0];
-                memmove(g_pb.warm, g_pb.warm + 1,
-                        --g_pb.nwarm * sizeof g_pb.warm[0]);
-            } else if (g_pb.nhot) {
+            if (idx && !warm) {
+                pthread_mutex_unlock(&g_pb.lock);
+                return nullptr;
+            }
+            bool listed = g_pb.coldpos < g_pb.ncold;
+            // With SSO an exact fragment is cheap. Promote actual draws,
+            // then follow the game's recorded order before compiling the
+            // expensive fallback. Linked programs still need fallback first.
+            if (g_pb.nhot && (g_sso || (!warm && !g_pb.nwarm))) {
                 e = g_pb.hot[0];
-                memmove(g_pb.hot, g_pb.hot + 1,
-                        --g_pb.nhot * sizeof g_pb.hot[0]);
-            } else if (g_pb.coldpos < g_pb.ncold) {
+                memmove(g_pb.hot, g_pb.hot + 1, --g_pb.nhot * sizeof g_pb.hot[0]);
+            } else if (listed && (warm || g_sso || !g_pb.nwarm)) {
                 e = g_pb.cold[g_pb.coldpos++];
+            } else if (!idx && g_pb.nwarm) {
+                e = g_pb.warm[0];
+                memmove(g_pb.warm, g_pb.warm + 1, --g_pb.nwarm * sizeof g_pb.warm[0]);
             } else {
                 pthread_cond_wait(&g_pb.wake, &g_pb.lock);
                 continue;
@@ -1156,6 +1163,10 @@ static int g_uber_on = -1;
 
 static void prog_want_uber(ProgSrc* v) {
     if (!g_pb.on || g_uber_on <= 0) return;
+    // Without a list the first few draws arrive back to back. Building
+    // the shared fallback between them would stall the only helper for
+    // about a second. Learn the exact programs on that first run.
+    if (g_sso && !g_pb.ncold) return;
     ProgEnt* e = prog_find(v, g_pb.uber_fs);
     if (!e) e = prog_add(v, g_pb.uber_fs, false);
     if (atomic_load_explicit(&e->state, memory_order_acquire) != 0) return;
@@ -1280,13 +1291,18 @@ static void prog_builder_start() {
         // switching modes is as cold as a new driver
         if (g_sso)
             strncat(g_warm_stamp, " separate", sizeof g_warm_stamp - strlen(g_warm_stamp) - 1);
+        const char* db = getenv("MESA_DISK_CACHE_DATABASE");
+        if (db && (!strcmp(db, "1") || !strcasecmp(db, "true")))
+            strncat(g_warm_stamp, " db", sizeof g_warm_stamp - strlen(g_warm_stamp) - 1);
         asprintf(&g_warm_path, "shaders/%s.warm", ctremu.romfilenoext);
     }
     if (gpu_gl_helper_bind && !getenv("SPIKE_NOASYNC")) {
         g_pb.on = true;
-        for (int b = 0; b < PROG_BUCKETS; b++) {
-            for (ProgSrc* v = g_pb.vsrc[b]; v; v = v->next) {
-                if (v->canon == v) prog_want_uber(v);
+        if (!g_sso) {
+            for (int b = 0; b < PROG_BUCKETS; b++) {
+                for (ProgSrc* v = g_pb.vsrc[b]; v; v = v->next) {
+                    if (v->canon == v) prog_want_uber(v);
+                }
             }
         }
         if (g_warm_path && !getenv("SPIKE_NOWARM")) {
@@ -1303,8 +1319,8 @@ static void prog_builder_start() {
                     old[0] ? old : "(none)", cold && g_pb.ncold ? ", warming" : "");
             if (cold && g_pb.ncold) {
                 g_warm_t0 = diag_now();
-                // the present thread keeps the card up while this counts
-                atomic_fetch_add(&g_prog_waiting, 1);
+                g_background_warm = g_sso && !getenv("SPIKE_BLOCKWARM");
+                if (!g_background_warm) atomic_fetch_add(&g_prog_waiting, 1);
                 atomic_store(&g_warming, true);
             } else if (cold && (f = fopen(g_warm_path, "w"))) {
                 fprintf(f, "%s\n", g_warm_stamp);
@@ -1463,6 +1479,7 @@ void gpu_gl_state_loaded(GPU* gpu, GPU* from, const u8* blob) {
     gpu->gsh = from->gsh;
     gpu->vsh = from->vsh;
     gpu->gsh.code_dirty = gpu->vsh.code_dirty = true;
+    gpu->hw_vs_dirty = true;
     gpu->vsh_uniform_dirty = true;
     memcpy(gpu->fixattrs, from->fixattrs, sizeof gpu->fixattrs);
     gpu->curfixattr = from->curfixattr;
@@ -3132,7 +3149,7 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
 
     // ensure unused entries are 0 so the hashing is consistent
     FragConfig fcfg = {};
-    FragUniforms fbuf;
+    FragUniforms fbuf = {}; // unused fields and padding participate in the hash
 
     // cull mode
     switch (gpu->regs.raster.cullmode) {
@@ -3447,7 +3464,8 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
             size_t uoff = stream_put(GL_UNIFORM_BUFFER, &vubuf, sizeof vubuf, g_ubo_align);
             gls_BindBufferRange(GL_UNIFORM_BUFFER, 0, g_stream, uoff, sizeof vubuf);
         }
-        if (gpu->vsh.code_dirty || !g_pb.cur_hw_vs) {
+        if (gpu->hw_vs_dirty || !g_pb.cur_hw_vs) {
+            gpu->hw_vs_dirty = false;
             u64 hash = gpu_hash_hw_shader(gpu);
             ProgSrc* p = src_find(g_pb.vsrc, hash);
             if (!p) p = src_add(g_pb.vsrc, hash, shader_dec_vs(gpu), false);
