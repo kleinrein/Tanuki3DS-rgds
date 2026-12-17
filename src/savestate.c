@@ -27,7 +27,7 @@
 #include "kernel/memory.h"
 #include "kernel/svc_types.h"
 
-#define SS_VERSION 2
+#define SS_VERSION 3
 #define SS_OLDEST 2
 #define SS_MAX_CHUNKS 32
 
@@ -842,7 +842,7 @@ bool savestate_write(const char* path, const void* blob, u64 blob_size) {
         ZSTD_CCtx_setParameter(ss->c, ZSTD_c_checksumFlag, 1);
         ZSTD_CCtx_setParameter(ss->c, ZSTD_c_nbWorkers, 2);
 
-        u32 version = SS_VERSION;
+        u32 version = (int)(render_scale() * 4) % 4 ? SS_VERSION : 2;
         u64 rom = ss_rom();
         ok = fwrite("T3DSSTAT", 8, 1, f) == 1 && fwrite(&version, 4, 1, f) == 1 &&
              fwrite(&rom, 8, 1, f) == 1;
@@ -1122,7 +1122,9 @@ SSLoaded* savestate_read(const char* path, bool* wrecked) {
             } else if (!memcmp(tag, "PICS", 4) && len < (1ull << 30)) {
                 free(out->blob);
                 out->blob = malloc(len + 1);
-                ok = ss_get(&ss, out->blob, len);
+                extern bool gpu_gl_validate_pictures(u8*, u64, u32);
+                ok = out->blob && ss_get(&ss, out->blob, len) &&
+                     gpu_gl_validate_pictures(out->blob, len, version);
             } else {
                 u8 skip[4096]; // from a later engine
                 for (u64 left = len; ok && left;) {

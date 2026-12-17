@@ -1,3 +1,4 @@
+#include <string.h>
 #include "emulator.h"
 
 #include <SDL3/SDL_scancode.h>
@@ -247,4 +248,12 @@ void emulator_calc_viewports() {
         ctremu.screens[SCREEN_TOP] = ctremu.screens[SCREEN_BOT];
         ctremu.screens[SCREEN_BOT] = tmp;
     }
+}
+
+int rgds_quarters;
+int rgds_scale_quarters(const char* value) {
+    static const char* const names[] = {"1", "1.25", "1.5", "1.75", "2", "2.25", "2.5", "2.75", "3"};
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i)
+        if (!strcmp(value, names[i])) return 4 + (int)i;
+    return 0;
 }

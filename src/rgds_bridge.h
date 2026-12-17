@@ -20,6 +20,7 @@ bool rgds_bridge_busy();
 void rgds_crash_note(const char* what, void* addr, void* pc, void* lr);
 // The Graphics page's choices, on the renderer thread before a panel is drawn.
 int rgds_bridge_filter();
+bool rgds_bridge_plane_ok(void);
 void rgds_bridge_layout(int panel, Rect* top, Rect* bot);
 // The panels' size in pixels (640x480 on the RG DS, 1024x768 on the RG DS Plus), once the windows exist.
 void rgds_bridge_set_panel(int w, int h);

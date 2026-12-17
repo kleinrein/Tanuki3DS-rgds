@@ -54,7 +54,7 @@ static struct {
     bool on;
     pthread_t thread;
     void (*bind)(bool);
-    void (*present)(int, int);
+    void (*present)(int, int, bool);
 
     GWMsg* msgs;
     alignas(64) atomic_uint msg_head;
@@ -77,6 +77,9 @@ static struct {
 
     bool skip;
     bool can_skip;
+    // Main thread only. One bit per refresh, including skipped frames.
+    u32 top_history;
+    bool last_skipped;
     u32 behind_sum, behind_n;
     u64 last_present;
     _Atomic u64 maxgap;
@@ -220,7 +223,7 @@ void gpu_worker_sync(bool finish) {
     g_w.wait_ns += gw_now() - t0;
 }
 
-void gpu_worker_start_frame(GPU* gpu) {
+void gpu_worker_start_frame(GPU* gpu, bool pending) {
     if (g_w.on) {
         g_w.behind_sum += g_w.presents -
                           atomic_load_explicit(&g_w.presents_done, memory_order_acquire);
@@ -231,6 +234,12 @@ void gpu_worker_start_frame(GPU* gpu) {
                     g_w.presents - atomic_load_explicit(&g_w.presents_done,
                                                         memory_order_acquire) >=
                         g_w.skip_after;
+        // A 30 Hz game often has a blank refresh followed by a vital one.
+        // Only shed work for games updating the top screen nearly every tick.
+        if (pending && g_w.can_skip && !g_w.last_skipped &&
+            __builtin_popcount(g_w.top_history) >= 28) skip = true;
+        g_w.last_skipped = skip;
+        g_w.top_history <<= 1;
         gw_push(GW_START_FRAME, skip, 0, 0, 0, 0, 0, 0, 0);
     } else {
         gpu_gl_start_frame(gpu);
@@ -239,7 +248,8 @@ void gpu_worker_start_frame(GPU* gpu) {
 
 // the game may run one whole frame ahead of what is on screen, no more
 void gpu_worker_present(int w, int h) {
-    gw_push(GW_PRESENT, w, h, 0, 0, 0, 0, 0, 0);
+    // Carry the guest rate with this image, before any presentation drops.
+    gw_push(GW_PRESENT, w, h, __builtin_popcount(g_w.top_history) >= 28, 0, 0, 0, 0, 0);
     g_w.presents++;
     g_vstream_presents++;
     u64 t0 = gw_now();
@@ -341,7 +351,7 @@ static void* gw_main(void* arg) {
                 extern bool rgds_bridge_wants_present();
                 if (!g_w.skip && (g_w.new_image || !g_w.only_new || rgds_bridge_wants_present())) {
                     g_w.new_image = false;
-                    g_w.present(a[0], a[1]);
+                    g_w.present(a[0], a[1], a[2]);
                     gpu_gl_frame_fence();
                     atomic_fetch_add(&g_w.drawn, 1);
                     u64 now = gw_now();
@@ -372,7 +382,7 @@ static void* gw_main(void* arg) {
     return nullptr;
 }
 
-void gpu_worker_start(GPU* gpu, void (*bind)(bool), void (*present)(int, int)) {
+void gpu_worker_start(GPU* gpu, void (*bind)(bool), void (*present)(int, int, bool)) {
     if (g_w.on) return;
     if (g_layout_log < 0) g_layout_log = getenv("SPIKE_LAYOUTLOG") != nullptr;
     if (!g_w.msgs) {
@@ -395,6 +405,8 @@ void gpu_worker_start(GPU* gpu, void (*bind)(bool), void (*present)(int, int)) {
     bind(false);
     g_w.can_skip = getenv("SPIKE_SKIP") != nullptr;
     g_w.skip_after = g_w.can_skip ? atoi(getenv("SPIKE_SKIP")) : 1;
+    g_w.top_history = 0;
+    g_w.last_skipped = false;
     g_w.skip = false;
     g_w.new_image = true;
     g_w.only_new = !getenv("SPIKE_PRESENT_ALL");
@@ -1077,6 +1089,7 @@ static void gw_invalidate(GPU* gpu, u32 paddr, u32 len) {
 void gpu_display_transfer(GPU* gpu, u32 paddr, int yoff, bool scalex,
                           bool scaley, bool vflip, int screenid) {
     if (g_w.on) {
+        if (screenid == 0) g_w.top_history |= 1;
         gw_push(GW_TRANSFER, paddr, yoff, scalex, scaley, vflip, screenid, 0, 0);
         return;
     }

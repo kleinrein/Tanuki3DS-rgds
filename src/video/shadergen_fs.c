@@ -101,7 +101,8 @@ const char* lutinput_str(int lutSel) {
 }
 
 void write_lut_read(DynString* s, FragConfig* fcfg, int lutNum, char* name) {
-    ds_printf(s, "texture(lightLuts, vec2(");
+    // Lighting tables have one level and linear filtering in both directions.
+    ds_printf(s, "textureLod(lightLuts, vec2(");
     if (fcfg->llutAbs & BIT(4 * lutNum + 1)) {
         // to ensure proper clamping we need to multiply by the size of the
         // texture
@@ -110,7 +111,7 @@ void write_lut_read(DynString* s, FragConfig* fcfg, int lutNum, char* name) {
     } else {
         ds_printf(s, "abs(%s)", lutinput_str(fcfg->llutSel >> 4 * lutNum & 7));
     }
-    ds_printf(s, ", %s)).r", name);
+    ds_printf(s, ", %s), 0.0).r", name);
     int scaleExp = (sbit(3))(fcfg->llutScale >> 4 * lutNum);
     if (scaleExp != 0) {
         float scale = powf(2, scaleExp);
@@ -270,9 +271,9 @@ void write_lighting(DynString* s, FragConfig* fcfg) {
         }
         if (envLuts & BIT(LLUT_DA) && !(fcfg->lconfig1.distattn & BIT(i))) {
             ds_printf(s,
-                      "float A_%d = texture(lightLuts, vec2(\n"
+                      "float A_%d = textureLod(lightLuts, vec2(\n"
                       "light[%d].attn_bias + light[%d].attn_scale * dist,\n"
-                      "LUT_DA_BASE + %d)).r;\n",
+                      "LUT_DA_BASE + %d), 0.0).r;\n",
                       i, i, i, i);
             ds_printf(s, "cp_%d *= A_%d;\n", i, i);
             ds_printf(s, "cs_%d *= A_%d;\n", i, i);
@@ -1021,54 +1022,61 @@ char* shader_gen_uber_fs(void) {
     return s.str;
 }
 
-char* shader_gen_fs(FragConfig* fcfg) {
+char* shader_gen_fs(FragConfig* fcfg, bool stencil) {
     DynString s;
     ds_init(&s, 8192);
 
     ds_printf(&s, fs_header);
 
+    if (stencil) ds_printf(&s, "uniform usampler2D stencilSource;\n");
     ds_printf(&s, "void main() {\n");
-
-    if (fcfg->texconfig.tex0enable) {
-        switch (fcfg->tex0type) {
-            case 0: // normal
-                ds_printf(&s, "vec4 tex0c = texture(tex0, texcoord0);\n");
-                break;
-            case 2: // shadow map
-                // shadow map sampling
-                // texcoord0.uvw is the fragment position in light space
-                // we read out the depth from the shadow map and compare
-                // with texcoord0.w which is fragment depth in light space
-                // to determine if it is in the shadow
-                // previously we did this by hand but now are using
-                // sampler2DShadow which does all this for us
-                ds_printf(&s,
-                          "vec4 tex0c = vec4("
-                          "1 - texture(tex0shadow, vec3(texcoord0%s, "
-                          "texcoordw-shadowBias)));\n",
-                          fcfg->shadowPerspective ? "/texcoordw" : "");
-                break;
-            case 1: // cube
-            case 4: // shadow cube
-                lwarnonce("cube map texture");
-                ds_printf(&s, "vec4 tex0c = vec4(1);\n");
-                break;
-            case 3: // projection
-                ds_printf(&s, "vec4 tex0c = textureProj(tex0, vec3(texcoord0, "
-                              "texcoordw));\n");
-                break;
-            default:
-                lwarnonce("unknown texture type %d", fcfg->tex0type);
-                ds_printf(&s, "vec4 tex0c = vec4(0);\n");
-        }
-    } else ds_printf(&s, "vec4 tex0c = vec4(0);\n");
-    if (fcfg->texconfig.tex1enable) {
-        ds_printf(&s, "vec4 tex1c = texture(tex1, texcoord1);\n");
-    } else ds_printf(&s, "vec4 tex1c = vec4(0);\n");
-    if (fcfg->texconfig.tex2enable) {
-        ds_printf(&s, "vec4 tex2c = texture(tex2, texcoord%d);\n",
+    if (stencil) {
+        ds_printf(&s, "vec4 tex0c = vec4(float(textureLod(stencilSource,texcoord0,0.0).r)/255.0);\n"
+                      "vec4 tex1c = vec4(float(textureLod(stencilSource,texcoord1,0.0).r)/255.0);\n"
+                      "vec4 tex2c = vec4(float(textureLod(stencilSource,texcoord%d,0.0).r)/255.0);\n",
                   fcfg->texconfig.tex2coord ? 1 : 2);
-    } else ds_printf(&s, "vec4 tex2c = vec4(0);\n");
+    } else {
+        if (fcfg->texconfig.tex0enable) {
+            switch (fcfg->tex0type) {
+                case 0: // normal
+                    ds_printf(&s, "vec4 tex0c = texture(tex0, texcoord0);\n");
+                    break;
+                case 2: // shadow map
+                    // shadow map sampling
+                    // texcoord0.uvw is the fragment position in light space
+                    // we read out the depth from the shadow map and compare
+                    // with texcoord0.w which is fragment depth in light space
+                    // to determine if it is in the shadow
+                    // previously we did this by hand but now are using
+                    // sampler2DShadow which does all this for us
+                    ds_printf(&s,
+                              "vec4 tex0c = vec4("
+                              "1 - texture(tex0shadow, vec3(texcoord0%s, "
+                              "texcoordw-shadowBias)));\n",
+                              fcfg->shadowPerspective ? "/texcoordw" : "");
+                    break;
+                case 1: // cube
+                case 4: // shadow cube
+                    lwarnonce("cube map texture");
+                    ds_printf(&s, "vec4 tex0c = vec4(1);\n");
+                    break;
+                case 3: // projection
+                    ds_printf(&s, "vec4 tex0c = textureProj(tex0, vec3(texcoord0, "
+                                  "texcoordw));\n");
+                    break;
+                default:
+                    lwarnonce("unknown texture type %d", fcfg->tex0type);
+                    ds_printf(&s, "vec4 tex0c = vec4(0);\n");
+            }
+        } else ds_printf(&s, "vec4 tex0c = vec4(0);\n");
+        if (fcfg->texconfig.tex1enable) {
+            ds_printf(&s, "vec4 tex1c = texture(tex1, texcoord1);\n");
+        } else ds_printf(&s, "vec4 tex1c = vec4(0);\n");
+        if (fcfg->texconfig.tex2enable) {
+            ds_printf(&s, "vec4 tex2c = texture(tex2, texcoord%d);\n",
+                      fcfg->texconfig.tex2coord ? 1 : 2);
+        } else ds_printf(&s, "vec4 tex2c = vec4(0);\n");
+    }
     if (fcfg->texconfig.tex3enable) {
         write_proctex(&s, fcfg);
     } else ds_printf(&s, "vec4 tex3c = vec4(0);\n");

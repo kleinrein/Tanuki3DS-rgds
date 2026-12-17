@@ -152,6 +152,16 @@ static bool set_frame(const char* frame) {
     return true;
 }
 
+// Compose overlays, rotated layouts, captures and custom shader effects
+// at panel resolution. A benchmark capture reads the original scanout input.
+bool rgds_bridge_plane_ok(void) {
+    return g.on && atomic_load(&g.fit) == 2 && !atomic_load(&g.second) &&
+           !atomic_load(&g.shader) && !atomic_load(&g.bar) && !g.lid[0] &&
+           !atomic_load(&g.show) && !atomic_load(&g.fps_on) &&
+           !ctremu.fastforward && SDL_GetTicksNS() >= atomic_load(&g.volume_until) &&
+           (!atomic_load(&g.capture_wanted) || getenv("TRACE_TOP"));
+}
+
 int rgds_bridge_filter() {
     if (!g.on) return ctremu.outputfilter;
     int fit = atomic_load(&g.fit);
@@ -541,6 +551,9 @@ static void command(const char* token, const char* what) {
         answer(token, "fps-on");
     } else if (!strncmp(what, "ds:", 3)) {
         answer(token, "ds-unavailable");
+    } else if (!strncmp(what, "play-scale:", 11)) {
+        bool ok = rgds_change_scale(rgds_scale_quarters(what + 11));
+        answer(token, ok ? "play-graphics-applied" : "play-graphics-failed");
     } else if (!strncmp(what, "play-graphics:", 14)) {
         int fit, second, used = 0;
         const char* frame = "";

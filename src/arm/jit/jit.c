@@ -403,6 +403,10 @@ void jit_invalidate_range(ArmCore* cpu, u32 start_addr, u32 len) {
 // A save state replaced the code and all it can branch to: every block goes at
 // once, without following links, and the packed area starts over.
 void jit_state_loaded(ArmCore* cpu) {
+    // Bulk disposal bypasses destroy_jit_block. Indirect branches must not
+    // jump into a recycled code arena after an in-process restore.
+    memset(g_jit_ic, 0, sizeof g_jit_ic);
+    g_jit_ic_used = false;
     for (int i = 0; i < 64; i++) {
         if (!cpu->jit_cache[i]) continue;
         for (int j = 0; j < BIT(16); j++) {

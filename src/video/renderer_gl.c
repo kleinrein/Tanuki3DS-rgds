@@ -118,35 +118,44 @@ static void prog_builder_start();
 static void gpu_gl_etc_start();
 static void prog_unbind();
 
-static void main_program_build(GLState* state) {
+static GLuint screen_program_build(bool sharp) {
     auto mainvs = glCreateShader(GL_VERTEX_SHADER);
     auto mainfs = glCreateShader(GL_FRAGMENT_SHADER);
     glShaderSource(mainvs, 1, &(const char*) {mainvertsource}, nullptr);
     glShaderSource(mainfs, 1,
-                   &(const char*) {ctremu.outputfilter == FILTER_SHARP_LINEAR
-                                       ? mainfragsharpsource
-                                       : mainfragsource},
+                   &(const char*) {sharp ? mainfragsharpsource : mainfragsource},
                    nullptr);
     glCompileShader(mainvs);
     glCompileShader(mainfs);
 
-    state->main_program = glCreateProgram();
-    glAttachShader(state->main_program, mainvs);
-    glAttachShader(state->main_program, mainfs);
-    glLinkProgram(state->main_program);
+    GLuint program = glCreateProgram();
+    glAttachShader(program, mainvs);
+    glAttachShader(program, mainfs);
+    glLinkProgram(program);
     glDeleteShader(mainvs);
     glDeleteShader(mainfs);
+    return program;
+}
+
+// The presenter owns its sampler so live filter changes cannot race
+// the worker while it exchanges texture and framebuffer handles.
+static bool panel_exchange;
+static GLuint panel_sampler;
+
+// The sampler uniforms default to texture unit zero for both programs.
+static void select_screen_program(GLState* state) {
+    state->main_program = ctremu.outputfilter == FILTER_SHARP_LINEAR
+                              ? state->sharp_program : state->linear_program;
+    state->footprint_location = glGetUniformLocation(state->main_program, "footprint");
 }
 
 // how the 3DS screens are scaled onto the panels, while the game runs
 void renderer_gl_set_filter(GLState* state, int filter) {
     if (filter == ctremu.outputfilter) return;
     ctremu.outputfilter = filter;
-    GLuint old = state->main_program;
-    main_program_build(state);
-    glDeleteProgram(old);
+    select_screen_program(state);
     glUseProgram(state->main_program);
-    glUniform1i(glGetUniformLocation(state->main_program, "screen"), 0);
+    if (panel_exchange) return;
     GLint f = filter == FILTER_NEAREST ? GL_NEAREST : GL_LINEAR;
     for (int i = 0; i < 2; i++) {
         glBindTexture(GL_TEXTURE_2D, state->screentex[i]);
@@ -156,9 +165,10 @@ void renderer_gl_set_filter(GLState* state, int filter) {
 }
 
 void renderer_gl_init(GLState* state, GPU* gpu) {
-    main_program_build(state);
+    state->linear_program = screen_program_build(false);
+    state->sharp_program = screen_program_build(true);
+    select_screen_program(state);
     glUseProgram(state->main_program);
-    glUniform1i(glGetUniformLocation(state->main_program, "screen"), 0);
 
     glGenVertexArrays(1, &state->main_vao);
     glBindVertexArray(state->main_vao);
@@ -244,6 +254,10 @@ void renderer_gl_init(GLState* state, GPU* gpu) {
     glBindVertexArray(state->gpu_vao_hw);
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, state->gpu_ebo);
 
+    // A restored game can update one screen a tick before the other.
+    // Give both copy and exchange a defined opaque black initial image.
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(true, true, true, true);
     glGenTextures(2, state->screentex);
     glGenFramebuffers(2, state->screenfbo);
     GLint filter =
@@ -251,14 +265,15 @@ void renderer_gl_init(GLState* state, GPU* gpu) {
     for (int i = 0; i < 2; i++) {
         glBindTexture(GL_TEXTURE_2D, state->screentex[i]);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                     SCREEN_HEIGHT * ctremu.videoscale,
-                     SCREEN_WIDTH(i) * ctremu.videoscale, 0, GL_RGBA,
+                     SCREEN_HEIGHT * render_scale(),
+                     SCREEN_WIDTH(i) * render_scale(), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
         glBindFramebuffer(GL_FRAMEBUFFER, state->screenfbo[i]);
         glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
                              state->screentex[i], 0);
+        glClearBufferfv(GL_COLOR, 0, (GLfloat[]){0, 0, 0, 1});
     }
 
     glGenTextures(1, &state->swrendertex);
@@ -339,15 +354,25 @@ void renderer_gl_init(GLState* state, GPU* gpu) {
                  GL_RED, GL_UNSIGNED_SHORT, nullptr);
 
     glGenBuffers(1, &state->pbo);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, state->pbo);
-    glBufferData(GL_PIXEL_PACK_BUFFER,
-                 4 * 512 * ctremu.videoscale * 512 * ctremu.videoscale, nullptr,
-                 GL_STATIC_DRAW);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
 }
 
+static struct {
+    bool tried;
+    GLuint fbo, nearest, prog[2], color_only, stencil_sampler;
+    GLint src[2];
+} depth_pack;
+
 void renderer_gl_destroy(GLState* state, GPU* gpu) {
-    glDeleteProgram(state->main_program);
+    glDeleteSamplers(1, &panel_sampler);
+    panel_sampler = 0;
+    glDeleteFramebuffers(1, &depth_pack.color_only);
+    glDeleteSamplers(1, &depth_pack.stencil_sampler);
+    glDeleteFramebuffers(1, &depth_pack.fbo);
+    for (int i = 0; i < 2; i++) glDeleteProgram(depth_pack.prog[i]);
+    glDeleteSamplers(1, &depth_pack.nearest);
+    memset(&depth_pack, 0, sizeof depth_pack);
+    glDeleteProgram(state->sharp_program);
+    glDeleteProgram(state->linear_program);
     glDeleteShader(state->gpu_vs);
     glDeleteShader(state->gpu_uberfs);
     for (int i = 0; i < MAX_PROGRAM; i++) {
@@ -389,17 +414,48 @@ void renderer_gl_destroy(GLState* state, GPU* gpu) {
 }
 
 // call before emulating gpu drawing
+// A colour-only draw can sample the same D24S8 image twice in a row.
+// Reuse only the last complete GPU conversion on this framebuffer.
+static TexInfo* packed_depth;
+static bool sample_color;
+static bool simple_state;
 u32 g_tex_frame; // spike: counts frames, so a texture's whole-content check happens once a frame
 static void tsq_begin(void);
 static void gls_invalidate(void);
 static void gls_textures_unknown(void);
 void gpu_gl_start_frame(GPU* gpu) {
+    packed_depth = nullptr;
+    if (!g_tex_frame) {
+        sample_color = getenv("SPIKE_SAMPLE_COLOR") != nullptr;
+        simple_state = getenv("SPIKE_SIMPLE_STATE") != nullptr;
+    }
     g_tex_frame++;
     gls_invalidate();
     tsq_begin();
     prog_unbind();
     glBindFramebuffer(GL_FRAMEBUFFER, gpu->curfb->fbo);
     if (g_wireframe) glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+}
+
+// The screen textures lie sideways. The output footprint is constant across
+// the viewport, including when the guest requests a different internal scale.
+static void draw_screen(GLState* state, int screen) {
+    if (state->footprint_location >= 0) {
+        float w = SCREEN_HEIGHT * render_scale();
+        float h = SCREEN_WIDTH(screen) * render_scale();
+        float sx = ctremu.screens[screen].h / w;
+        float sy = ctremu.screens[screen].w / h;
+        // With no magnification on either axis the sharp filter is the identity
+        // on UVs. Use the regular sampler (unit 0) for the entire draw.
+        if (sx <= 1 && sy <= 1) {
+            glUseProgram(state->linear_program);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glUseProgram(state->main_program);
+            return;
+        }
+        glUniform4f(state->footprint_location, w, h, sx > 1 ? sx : 1, sy > 1 ? sy : 1);
+    }
+    glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
 // call at end of frame
@@ -441,7 +497,7 @@ void render_gl_main(GLState* state) {
             glBindVertexArray(state->main_vao);
             continue;
         }
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        draw_screen(state, i);
     }
 }
 
@@ -454,17 +510,31 @@ static GLsync g_pset_done[PSETS];  // the panels were drawn from it (present thr
 static int g_pset_last = -1, g_pset_filter = -1;
 // direct mode: the display transfers write into a set themselves, no copy; a frame hands over
 // the set that holds each screen's latest image (a screen the game did not redraw keeps its set)
-static bool g_pset_direct;
+static bool g_pset_direct, bench_panels;
+static bool exchange_screens, screen_written[2];
+// A queued pair and a pair in use each pin at most two slots. The
+// current screens are the most recently submitted pair, plus the
+// worker needs one free slot. Copy mode keeps each pair together.
+static int slot_count(void) {
+    return g_pset_direct ? PSETS : exchange_screens ? 5 : 3;
+}
 static int (*g_pset_busy)(int* out);
 static int g_pset_write = -1, g_pset_screen[2] = {-1, -1};
 
 void gpu_gl_present_direct(bool on, int (*busy)(int* out)) {
-    // Off since 2026-11-05: with it the top panel showed the bottom screen's picture for single
-    // frames, about once a second in a Mario Kart 7 race (13 of 335 captured frames against 0 of
-    // 338 with the copy), which is the blinking the owner saw. The cause is not found: the set
-    // bookkeeping gives each screen its own texture, yet the top panel's draw sampled the bottom
-    // one. SPIKE_PRESENT_DIRECT=1 turns it back on for looking into that.
-    g_pset_direct = on && getenv("SPIKE_PRESENT_DIRECT") && !getenv("SPIKE_PRESENT_COPY");
+    // Both panels flashed during Plus testing. Restrict the experimental
+    // route to the SDL offscreen driver even if a stale test flag is set.
+    const char* driver = SDL_GetCurrentVideoDriver();
+    g_pset_direct = on && driver && !strcmp(driver, "offscreen") &&
+                    getenv("SPIKE_PRESENT_DIRECT") && !getenv("SPIKE_PRESENT_COPY");
+    // Transfers still target private screen FBOs. Exchange only completed
+    // images at handoff. Keep the direct transfer path off physical panels.
+    panel_exchange = on && driver && !strcmp(driver, "kmsdrm") &&
+                     getenv("SPIKE_PANEL_EXCHANGE") && !getenv("SPIKE_PRESENT_COPY");
+    if (panel_exchange) {
+        exchange_screens = true;
+        fprintf(stderr, "Swapping complete screen textures\n");
+    }
     g_pset_busy = busy;
 }
 
@@ -526,16 +596,19 @@ static void tsq_end() {
 }
 
 static void pset_init(GLState* state) {
-    glGenTextures(PSETS * 2, &g_pset_tex[0][0]);
-    glGenFramebuffers(PSETS * 2, &g_pset_fbo[0][0]);
-    for (int s = 0; s < PSETS; s++) {
+    // The offscreen replay holds the filter fixed. Set it on the producer
+    // before publishing any textures, including those that will rotate.
+    GLint filter = bench_panels && ctremu.outputfilter == FILTER_NEAREST ? GL_NEAREST : GL_LINEAR;
+    glGenTextures(slot_count() * 2, &g_pset_tex[0][0]);
+    glGenFramebuffers(slot_count() * 2, &g_pset_fbo[0][0]);
+    for (int s = 0; s < slot_count(); s++) {
         for (int i = 0; i < 2; i++) {
             glBindTexture(GL_TEXTURE_2D, g_pset_tex[s][i]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCREEN_HEIGHT * ctremu.videoscale,
-                         SCREEN_WIDTH(i) * ctremu.videoscale, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SCREEN_HEIGHT * render_scale(),
+                         SCREEN_WIDTH(i) * render_scale(), 0, GL_RGBA, GL_UNSIGNED_BYTE,
                          nullptr);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
             glBindFramebuffer(GL_FRAMEBUFFER, g_pset_fbo[s][i]);
             glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, g_pset_tex[s][i], 0);
         }
@@ -550,8 +623,8 @@ static int pset_pick(GLState* state) {
     avoid[n++] = g_pset_screen[0];
     avoid[n++] = g_pset_screen[1];
     int s = g_pset_last;
-    for (int tries = 0; tries < PSETS; tries++) {
-        s = (s + 1) % PSETS;
+    for (int tries = 0; tries < slot_count(); tries++) {
+        s = (s + 1) % slot_count();
         bool bad = false;
         for (int i = 0; i < n; i++) bad |= avoid[i] == s;
         if (!bad) break;
@@ -567,11 +640,34 @@ static int pset_pick(GLState* state) {
     static int wait = -1;
     if (wait < 0) wait = getenv("SPIKE_PSETWAIT") != nullptr;
     if (g_pset_done[s]) {
-        if (wait) glClientWaitSync(g_pset_done[s], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000);
+        if (bench_panels || panel_exchange) glWaitSync(g_pset_done[s], 0, GL_TIMEOUT_IGNORED);
+        else if (wait) glClientWaitSync(g_pset_done[s], GL_SYNC_FLUSH_COMMANDS_BIT, 100000000);
         glDeleteSync(g_pset_done[s]);
         g_pset_done[s] = nullptr;
     }
     return s;
+}
+
+// Select the offscreen replay mode independently from KMSDRM presentation.
+// Preserve each screen independently until the next transfer to it.
+void gpu_gl_bench_mode(bool exchange) {
+    const char* driver = SDL_GetCurrentVideoDriver();
+    bench_panels = driver && !strcmp(driver, "offscreen");
+    exchange_screens = bench_panels && exchange;
+}
+
+static void prepare_screen_transfer(GLState* state, int i, bool full) {
+    if (screen_written[i]) return;
+    screen_written[i] = true;
+    if (full) return;
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, state->screenfbo[i]);
+    if (g_pset_screen[i] < 0) {
+        glClearBufferfv(GL_COLOR, 0, (GLfloat[]){0, 0, 0, 1});
+        return;
+    }
+    int w = SCREEN_HEIGHT * render_scale(), h = SCREEN_WIDTH(i) * render_scale();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, g_pset_fbo[g_pset_screen[i]][i]);
+    glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
 }
 
 // where a display transfer draws screen `screen` this frame
@@ -589,22 +685,49 @@ void gpu_gl_present_finish(GLState* state, int sets[2]) {
     int s;
     if (g_pset_direct) {
         s = g_pset_write;
-        if (s < 0) {
-            // nothing was drawn to the screens this frame: hand the last images over again
-            s = g_pset_screen[0] >= 0 ? g_pset_screen[0] : pset_pick(state);
-            if (g_pset_screen[0] < 0) g_pset_screen[0] = s;
-            if (g_pset_screen[1] < 0) g_pset_screen[1] = s;
-        }
+        if (s < 0) s = g_pset_screen[0] >= 0 ? g_pset_screen[0] : pset_pick(state);
         g_pset_write = -1;
+        // The first transfer can update only one panel. Never access set -1
+        // or present uninitialized texture storage for the other panel.
+        for (int i = 0; i < 2; i++) {
+            if (g_pset_screen[i] >= 0) continue;
+            gls_invalidate();
+            glDisable(GL_SCISSOR_TEST);
+            glColorMask(true, true, true, true);
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_pset_fbo[s][i]);
+            glClearBufferfv(GL_COLOR, 0, (GLfloat[]){0, 0, 0, 1});
+            g_pset_screen[i] = s;
+        }
         sets[0] = g_pset_screen[0];
         sets[1] = g_pset_screen[1];
+    } else if (exchange_screens) {
+        // Keep a slot pinned while either panel still needs its texture.
+        // A partial transfer restores from that screen's last slot above.
+        s = -1;
+        for (int i = 0; i < 2; i++) {
+            if (!screen_written[i] && g_pset_screen[i] >= 0) {
+                sets[i] = g_pset_screen[i];
+                continue;
+            }
+            // Before the first transfer the screen texture holds opaque black.
+            if (s < 0) s = pset_pick(state);
+            sets[i] = g_pset_screen[i] = s;
+            GLuint tex = state->screentex[i], fbo = state->screenfbo[i];
+            state->screentex[i] = g_pset_tex[s][i];
+            state->screenfbo[i] = g_pset_fbo[s][i];
+            g_pset_tex[s][i] = tex;
+            g_pset_fbo[s][i] = fbo;
+            screen_written[i] = false;
+        }
+        if (s < 0) return;
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
     } else {
         s = pset_pick(state);
         gls_invalidate();
         glDisable(GL_SCISSOR_TEST);
         glColorMask(true, true, true, true);
         for (int i = 0; i < 2; i++) {
-            int w = SCREEN_HEIGHT * ctremu.videoscale, h = SCREEN_WIDTH(i) * ctremu.videoscale;
+            int w = SCREEN_HEIGHT * render_scale(), h = SCREEN_WIDTH(i) * render_scale();
             glBindFramebuffer(GL_READ_FRAMEBUFFER, state->screenfbo[i]);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, g_pset_fbo[s][i]);
             glBlitFramebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
@@ -618,9 +741,13 @@ void gpu_gl_present_finish(GLState* state, int sets[2]) {
 }
 
 // present thread, in its own context: render_gl_main from the frame's sets
-void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao) {
-    for (int i = 0; i < 2; i++) {
-        if (g_pset_ready[sets[i]]) glWaitSync(g_pset_ready[sets[i]], 0, GL_TIMEOUT_IGNORED);
+void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao, bool wait, bool cropped) {
+    // One producer fence per distinct slot. Both offscreen draws share the context.
+    if (wait) {
+        for (int i = 0; i < 2; i++) {
+            if ((bench_panels || panel_exchange) && i && sets[1] == sets[0]) break;
+            if (g_pset_ready[sets[i]]) glWaitSync(g_pset_ready[sets[i]], 0, GL_TIMEOUT_IGNORED);
+        }
     }
     glUseProgram(state->main_program);
     glBindVertexArray(vao);
@@ -633,14 +760,42 @@ void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao) {
     glDisable(GL_STENCIL_TEST);
     glDisable(GL_CULL_FACE);
     glDisable(GL_SCISSOR_TEST);
-    glClearColor(0, 0, 0, 0);
-    glClear(GL_COLOR_BUFFER_BIT);
+    // A KMS crop displays exactly the area that the opaque draw fills.
+    // Do not store a full-panel clear outside that rectangle.
+    static bool checked;
+    static PFNGLINVALIDATEFRAMEBUFFERPROC discard;
+    if (cropped && !checked) {
+        checked = true;
+        if (SDL_GL_ExtensionSupported("GL_ARB_invalidate_subdata"))
+            discard = (PFNGLINVALIDATEFRAMEBUFFERPROC)SDL_GL_GetProcAddress("glInvalidateFramebuffer");
+        fprintf(stderr, "Cropped discard %d\n", discard != NULL);
+    }
+    if (cropped && discard) {
+        const GLenum color = GL_COLOR;
+        discard(GL_FRAMEBUFFER, 1, &color);
+    } else {
+        glClearColor(0, 0, 0, 0);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     glActiveTexture(GL_TEXTURE0);
     if (gpu_gl_panel_ground && gpu_gl_panel_ground()) glUseProgram(state->main_program);
-    if (g_pset_filter != ctremu.outputfilter) {
+    // A presenter must never walk the whole pool while the worker
+    // exchanges slots. Filtering lives on this context's sampler.
+    if (panel_exchange && !panel_sampler) {
+        glGenSamplers(1, &panel_sampler);
+        g_pset_filter = -1;
+    }
+    // The panel handles the resize. The GPU only rotates the image.
+    int filter = cropped && panel_exchange ? FILTER_NEAREST : ctremu.outputfilter;
+    if (panel_exchange && g_pset_filter != filter) {
+        g_pset_filter = filter;
+        GLint f = g_pset_filter == FILTER_NEAREST ? GL_NEAREST : GL_LINEAR;
+        glSamplerParameteri(panel_sampler, GL_TEXTURE_MIN_FILTER, f);
+        glSamplerParameteri(panel_sampler, GL_TEXTURE_MAG_FILTER, f);
+    } else if (!panel_exchange && !bench_panels && g_pset_filter != ctremu.outputfilter) {
         g_pset_filter = ctremu.outputfilter;
         GLint f = g_pset_filter == FILTER_NEAREST ? GL_NEAREST : GL_LINEAR;
-        for (int k = 0; k < PSETS; k++) {
+        for (int k = 0; k < slot_count(); k++) {
             for (int i = 0; i < 2; i++) {
                 glBindTexture(GL_TEXTURE_2D, g_pset_tex[k][i]);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
@@ -658,7 +813,9 @@ void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao) {
             glBindVertexArray(vao);
             continue;
         }
-        glDrawArrays(GL_TRIANGLES, 0, 3);
+        if (panel_exchange) glBindSampler(0, panel_sampler);
+        draw_screen(state, i);
+        if (panel_exchange) glBindSampler(0, 0);
     }
 }
 
@@ -1348,6 +1505,7 @@ static void update_cur_fb(GPU* gpu) {
         gpu->curfb->width == w && h <= gpu->curfb->height)
         return;
 
+    packed_depth = nullptr;
     if (gpu->regs.fb.colorbuf_loc == 0) {
         // uhh (if we ignored this it would corrupt the cache)
         lwarn("null framebuffer");
@@ -1390,16 +1548,16 @@ static void update_cur_fb(GPU* gpu) {
 
         glBindTexture(GL_TEXTURE_2D, curfb->color_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                     curfb->width * ctremu.videoscale,
-                     curfb->height * ctremu.videoscale, 0, GL_RGBA,
+                     curfb->width * render_scale(),
+                     curfb->height * render_scale(), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, nullptr);
         // framebuffers have no mipmaps
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
 
         glBindTexture(GL_TEXTURE_2D, curfb->depth_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8,
-                     curfb->width * ctremu.videoscale,
-                     curfb->height * ctremu.videoscale, 0, GL_DEPTH_STENCIL,
+                     curfb->width * render_scale(),
+                     curfb->height * render_scale(), 0, GL_DEPTH_STENCIL,
                      GL_UNSIGNED_INT_24_8, nullptr);
         // needed for the texture viewer
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
@@ -1411,6 +1569,101 @@ static void update_cur_fb(GPU* gpu) {
     }
 
     gpu->curfb = curfb;
+}
+
+// Build the replacement set before committing any handles. A failed
+// allocation leaves the old framebuffers usable at the previous scale.
+typedef struct {
+    GLuint *fbo, *color, *depth;
+    GLuint new_fbo, new_color, new_depth;
+    int w, h;
+    bool scratch;
+} ResizeTarget;
+
+bool gpu_gl_resize(GPU* gpu, int quarters) {
+    packed_depth = nullptr;
+    GLState* gl = &gpu->gl;
+    float old = render_scale(), scale = quarters * 0.25f;
+    ResizeTarget targets[FB_MAX + 2 + PSETS * 2] = {};
+    int count = 0;
+    for (int i = 0; i < FB_MAX; ++i) {
+        FBInfo* fb = &gpu->fbs.d[i];
+        if (fb->width && fb->height)
+            targets[count++] = (ResizeTarget){.fbo=&fb->fbo, .color=&fb->color_tex, .depth=&fb->depth_tex,
+                                               .w=fb->width, .h=fb->height};
+    }
+    for (int i = 0; i < 2; ++i) {
+        targets[count++] = (ResizeTarget){.fbo=&gl->screenfbo[i], .color=&gl->screentex[i],
+                                           .w=SCREEN_HEIGHT, .h=SCREEN_WIDTH(i)};
+        for (int k = 0; k < slot_count() && g_pset_tex[k][i]; ++k)
+            targets[count++] = (ResizeTarget){.fbo=&g_pset_fbo[k][i], .color=&g_pset_tex[k][i],
+                                               .w=SCREEN_HEIGHT, .h=SCREEN_WIDTH(i),
+                                               .scratch=!g_pset_direct && g_pset_screen[i] != k};
+    }
+    for (int k = 0; k < slot_count(); ++k)
+        if (g_pset_done[k]) glWaitSync(g_pset_done[k], 0, GL_TIMEOUT_IGNORED);
+    gls_invalidate();
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(true, true, true, true);
+    glActiveTexture(GL_TEXTURE0);
+    bool ok = glGetError() == GL_NO_ERROR;
+    for (int n = 0; n < count && ok; ++n) {
+        ResizeTarget* t = targets + n;
+        int w = t->w * scale, h = t->h * scale;
+        glGenFramebuffers(1, &t->new_fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->new_fbo);
+        glGenTextures(1, &t->new_color);
+        glBindTexture(GL_TEXTURE_2D, t->new_color);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        if (!t->depth) {
+            GLint filter = ctremu.outputfilter == FILTER_NEAREST ? GL_NEAREST : GL_LINEAR;
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+        }
+        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->new_color, 0);
+        GLbitfield mask = GL_COLOR_BUFFER_BIT;
+        if (t->depth) {
+            glGenTextures(1, &t->new_depth);
+            glBindTexture(GL_TEXTURE_2D, t->new_depth);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL,
+                         GL_UNSIGNED_INT_24_8, nullptr);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, t->new_depth, 0);
+            mask |= GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+        }
+        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            ok = false;
+            break;
+        }
+        // The queue is drained. Slots outside the latest pair are always
+        // completely overwritten, or restored from that pair before partial use.
+        if (t->scratch) continue;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, *t->fbo);
+        glBlitFramebuffer(0, 0, t->w * old, t->h * old, 0, 0, w, h, mask, GL_NEAREST);
+        ok = glGetError() == GL_NO_ERROR;
+    }
+    glFinish();
+    if (glGetError() != GL_NO_ERROR) ok = false;
+    for (int n = 0; n < count; ++n) {
+        ResizeTarget* t = targets + n;
+        glDeleteFramebuffers(1, ok ? t->fbo : &t->new_fbo);
+        glDeleteTextures(1, ok ? t->color : &t->new_color);
+        if (t->depth) glDeleteTextures(1, ok ? t->depth : &t->new_depth);
+        if (ok) {
+            *t->fbo = t->new_fbo;
+            *t->color = t->new_color;
+            if (t->depth) *t->depth = t->new_depth;
+        }
+    }
+    if (ok) {
+        rgds_quarters = quarters;
+        g_pset_filter = -1;
+        for (int i = 0; i < FB_MAX; i++) gpu->fbs.d[i].dirty = true;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, gpu->curfb ? gpu->curfb->fbo : 0);
+    gls_invalidate();
+    return ok;
 }
 
 // the framebuffers' colours in a save state; depth starts over
@@ -1434,6 +1687,35 @@ bool savestate_get(void* ss, void* p, size_t n);
         v_;                                                                    \
     })
 
+static u64 picture_bytes(u32 w, u32 h, float scale) {
+    // Match the independent integer conversions at glTexImage2D/glReadPixels.
+    return (u64)(u32)(w * scale) * (u32)(h * scale) * 4;
+}
+
+bool gpu_gl_validate_pictures(u8* data, u64 len, u32 version) {
+    if (len < 16) return false;
+    const u8* blob = data;
+    u32 count = BLOB_GET(u32);
+    blob += sizeof(u64);
+    u32 q = BLOB_GET(u32);
+    if (version == 2) {
+        if (!q || q > 16) return false;
+        q *= 4;
+    } else if (q < 5 || q > 11 || q == 8) return false;
+    if (count > FB_MAX) return false;
+    memcpy(data + 12, &q, sizeof q);
+    u64 pos = 16;
+    for (u32 i = 0; i < count; ++i) {
+        if (pos + FB_FIELDS > len) return false;
+        blob = data + pos + sizeof(u64) + sizeof(u32);
+        u32 w = BLOB_GET(u32);
+        u32 h = BLOB_GET(u32);
+        if (!w || !h || w > 16384 || h > 16384) return false;
+        pos += FB_FIELDS + picture_bytes(w, h, q * 0.25f);
+    }
+    return pos == len;
+}
+
 void* gpu_gl_fbs_capture(GPU* gpu, u64* size) {
     u32 count = 0;
     u64 total = sizeof count + sizeof(u64) + sizeof(u32);
@@ -1441,14 +1723,15 @@ void* gpu_gl_fbs_capture(GPU* gpu, u64* size) {
         FBInfo* fb = &gpu->fbs.d[i];
         if (!fb->color_paddr || !fb->width) continue;
         count++;
-        total += FB_FIELDS + (u64) fb->width * fb->height * ctremu.videoscale *
-                                 ctremu.videoscale * 4;
+        total += FB_FIELDS + picture_bytes(fb->width, fb->height, render_scale());
     }
     u8* blob = calloc(1, total); // the unused bytes after a framebuffer's fields stay zero
     u8* p = blob;
     BLOB_PUT(count);
     BLOB_PUT((u64) (gpu->curfb ? gpu->curfb->color_paddr : 0));
-    BLOB_PUT((u32) ctremu.videoscale);
+    // Version 2 uses integral multipliers. Only fractional saves need v3.
+    u32 q = render_scale() * 4;
+    BLOB_PUT(q % 4 ? q : q / 4);
     glPixelStorei(GL_PACK_ALIGNMENT, 4);
     for (int i = 0; i < FB_MAX; i++) {
         FBInfo* fb = &gpu->fbs.d[i];
@@ -1464,7 +1747,7 @@ void* gpu_gl_fbs_capture(GPU* gpu, u64* size) {
         BLOB_PUT((u8) fb->shadowMap);
         BLOB_PUT((u8) fb->dirty);
         p = fields + FB_FIELDS;
-        u32 w = fb->width * ctremu.videoscale, h = fb->height * ctremu.videoscale;
+        u32 w = fb->width * render_scale(), h = fb->height * render_scale();
         glBindFramebuffer(GL_FRAMEBUFFER, fb->fbo);
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, p);
         p += w * h * 4;
@@ -1476,6 +1759,7 @@ void* gpu_gl_fbs_capture(GPU* gpu, u64* size) {
 
 // gpu is the running renderer, from the guest state as it was saved
 void gpu_gl_state_loaded(GPU* gpu, GPU* from, const u8* blob) {
+    packed_depth = nullptr;
     gpu->gsh = from->gsh;
     gpu->vsh = from->vsh;
     gpu->gsh.code_dirty = gpu->vsh.code_dirty = true;
@@ -1526,6 +1810,11 @@ void gpu_gl_state_loaded(GPU* gpu, GPU* from, const u8* blob) {
     u32 count = BLOB_GET(u32);
     u64 cur = BLOB_GET(u64);
     u32 scale = BLOB_GET(u32);
+    // The reader normalized the validated scale field to quarters.
+    float saved_scale = scale * 0.25f;
+    gls_invalidate();
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(true, true, true, true);
     for (u32 n = 0; n < count && n < FB_MAX; n++) {
         const u8* fields = blob;
         u64 color_paddr = BLOB_GET(u64);
@@ -1543,13 +1832,13 @@ void gpu_gl_state_loaded(GPU* gpu, GPU* from, const u8* blob) {
         BLOB_GET(u8);
         fb->dirty = true;
         blob = fields + FB_FIELDS;
-        u32 w = fb->width * ctremu.videoscale, h = fb->height * ctremu.videoscale;
-        // saved at another resolution: the game draws the picture again on its next frame
-        bool same = scale == (u32) ctremu.videoscale;
+        u32 w = fb->width * render_scale(), h = fb->height * render_scale();
+        bool same = saved_scale == render_scale();
+        const u8* pixels = blob;
         glBindFramebuffer(GL_FRAMEBUFFER, fb->fbo);
         glBindTexture(GL_TEXTURE_2D, fb->color_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, same ? blob : nullptr);
-        blob += (u64) fb->width * fb->height * scale * scale * 4;
+        blob += picture_bytes(fb->width, fb->height, saved_scale);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glBindTexture(GL_TEXTURE_2D, fb->depth_tex);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, w, h, 0, GL_DEPTH_STENCIL,
@@ -1557,6 +1846,21 @@ void gpu_gl_state_loaded(GPU* gpu, GPU* from, const u8* blob) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fb->color_tex, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, fb->depth_tex, 0);
+        // Preserve render-to-texture images even when the guest only draws
+        // them once. The saved framebuffer dimensions can be odd.
+        if (!same) {
+            GLuint source, tex;
+            glGenFramebuffers(1, &source);
+            glGenTextures(1, &tex);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, source);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            int sw = fb->width * saved_scale, sh = fb->height * saved_scale;
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sw, sh, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            glBlitFramebuffer(0, 0, sw, sh, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+            glDeleteFramebuffers(1, &source);
+            glDeleteTextures(1, &tex);
+        }
     }
     for (int i = 0; i < FB_MAX; i++) {
         if (cur && gpu->fbs.d[i].color_paddr == cur) gpu->curfb = &gpu->fbs.d[i];
@@ -1597,23 +1901,49 @@ void gpu_gl_display_transfer(GPU* gpu, u32 paddr, int yoffdst, bool scalex,
     glDisable(GL_SCISSOR_TEST);
     glColorMask(true, true, true, true);
 
+    if (exchange_screens) {
+        int offset = yoffsrc + yoffdst;
+        bool full = offset >= 0 && offset + (SCREEN_WIDTH(screenid) << scaley) <= fb->height &&
+                    (SCREEN_HEIGHT << scalex) <= fb->width;
+        prepare_screen_transfer(&gpu->gl, screenid, full);
+    }
+    // Allocating the first set also changes the read framebuffer.
+    GLuint target = screen_target_fbo(gpu, screenid);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, fb->fbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen_target_fbo(gpu, screenid));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
 
     int yoff = yoffsrc + yoffdst;
 
     int srcX0 = 0;
     int srcY0 = (fb->height - (SCREEN_WIDTH(screenid) << scaley) - yoff) *
-                ctremu.videoscale;
-    int srcX1 = (SCREEN_HEIGHT << scalex) * ctremu.videoscale;
-    int srcY1 = (fb->height - yoff) * ctremu.videoscale;
+                render_scale();
+    int srcX1 = (SCREEN_HEIGHT << scalex) * render_scale();
+    int srcY1 = (fb->height - yoff) * render_scale();
     int dstX0 = 0;
-    int dstY0 = vflip ? SCREEN_WIDTH(screenid) * ctremu.videoscale : 0;
-    int dstX1 = SCREEN_HEIGHT * ctremu.videoscale;
-    int dstY1 = vflip ? 0 : SCREEN_WIDTH(screenid) * ctremu.videoscale;
+    int dstY0 = vflip ? SCREEN_WIDTH(screenid) * render_scale() : 0;
+    int dstX1 = SCREEN_HEIGHT * render_scale();
+    int dstY1 = vflip ? 0 : SCREEN_WIDTH(screenid) * render_scale();
 
+    // The screen target is private. A complete replacement needs none of
+    // the preceding contents. Preserve partial transfers and scaled filtering.
+    bool exact = srcX1 == dstX1 && srcY1 - srcY0 == abs(dstY1 - dstY0);
+    if (panel_exchange && exact && srcY0 >= 0 && srcY1 <= fb->height * render_scale() &&
+        srcX1 <= fb->width * render_scale() && target && fb->fbo != target) {
+        static bool checked;
+        static PFNGLINVALIDATEFRAMEBUFFERPROC invalidate;
+        if (!checked) {
+            checked = true;
+            if (SDL_GL_ExtensionSupported("GL_ARB_invalidate_subdata"))
+                invalidate = (PFNGLINVALIDATEFRAMEBUFFERPROC)SDL_GL_GetProcAddress("glInvalidateFramebuffer");
+            fprintf(stderr, "Screen transfer discard %d\n", invalidate != NULL);
+        }
+        if (invalidate) {
+            const GLenum attachment = GL_COLOR_ATTACHMENT0;
+            invalidate(GL_DRAW_FRAMEBUFFER, 1, &attachment);
+        }
+    }
     glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1,
-                      GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                      GL_COLOR_BUFFER_BIT, exact ? GL_NEAREST : GL_LINEAR);
 
     // make sure this gets rebound before next draw
     glBindFramebuffer(GL_FRAMEBUFFER, gpu->curfb->fbo);
@@ -1624,6 +1954,7 @@ void gpu_gl_display_transfer(GPU* gpu, u32 paddr, int yoffdst, bool scalex,
 // transfer from there finds the picture. Guest memory is not written.
 void gpu_gl_display_transfer_fb(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 win, u32 hin, u32 wout,
                                 u32 hout, u32 fmtout, u32 flags) {
+    packed_depth = nullptr;
     static const u32 bpp[8] = {4, 3, 2, 2, 2, 4, 4, 4};
     FBInfo* src = gpu_fbcache_find_within(gpu, srcpaddr);
     if (!src || !wout || !hout || dstpaddr == srcpaddr) {
@@ -1651,11 +1982,11 @@ void gpu_gl_display_transfer_fb(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 win, u
         dst->width = wout;
         dst->height = hout;
         glBindTexture(GL_TEXTURE_2D, dst->color_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wout * ctremu.videoscale, hout * ctremu.videoscale, 0, GL_RGBA,
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wout * render_scale(), hout * render_scale(), 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glBindTexture(GL_TEXTURE_2D, dst->depth_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, wout * ctremu.videoscale, hout * ctremu.videoscale, 0,
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, wout * render_scale(), hout * render_scale(), 0,
                      GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, nullptr);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->color_tex, 0);
@@ -1670,7 +2001,7 @@ void gpu_gl_display_transfer_fb(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 win, u
     glBindFramebuffer(GL_READ_FRAMEBUFFER, src->fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst->fbo);
 
-    int sc = ctremu.videoscale;
+    float sc = render_scale();
     int sw = wout << scalex, sh = hout << scaley;
     int sy0 = (int) src->height - yoffsrc - sh;
     if (sy0 < 0) sy0 = 0;
@@ -1718,12 +2049,15 @@ void gpu_gl_render_lcd_fb(GPU* gpu, u32 paddr, u32 fmt, int screenid) {
     glDisable(GL_SCISSOR_TEST);
     glColorMask(true, true, true, true);
 
+    // Allocating the first set also changes the read framebuffer.
+    GLuint target = screen_target_fbo(gpu, screenid);
+    if (exchange_screens) screen_written[screenid] = true;
     glBindFramebuffer(GL_READ_FRAMEBUFFER, gpu->gl.swrenderfbo);
-    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, screen_target_fbo(gpu, screenid));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
 
     glBlitFramebuffer(0, 0, SCREEN_HEIGHT, SCREEN_WIDTH(screenid), 0,
-                      SCREEN_WIDTH(screenid) * ctremu.videoscale,
-                      SCREEN_HEIGHT * ctremu.videoscale, 0, GL_COLOR_BUFFER_BIT,
+                      SCREEN_WIDTH(screenid) * render_scale(),
+                      SCREEN_HEIGHT * render_scale(), 0, GL_COLOR_BUFFER_BIT,
                       GL_NEAREST);
 
     glBindFramebuffer(GL_FRAMEBUFFER, gpu->curfb->fbo);
@@ -1783,6 +2117,7 @@ static void tex_shadow_refresh(GPU* gpu, TexInfo* tex) {
 // is bound. False when an ETC-native texture meets a block it cannot flip exactly.
 static bool tex_upload_tiles(TexInfo* tex, int l, u32 lh, u32 tx, u32 ty, u32 tw, u32 th,
                              const u8* row, u32 pitch, u32 rowbytes) {
+    if (packed_depth == tex) packed_depth = nullptr;
     u32 w = tw * 8, h = th * 8;
     u8* raw = malloc(pitch * th);
     u8* dec = malloc(w * h * 4);
@@ -1945,6 +2280,7 @@ static bool tex_partial_update(GPU* gpu, TexInfo* tex, u32 dstpaddr, u32 size,
 
 void gpu_gl_texture_copy(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 size,
                          u32 srcpitch, u32 srcgap, u32 dstpitch, u32 dstgap) {
+    packed_depth = nullptr;
 
     if (!srcpitch || !dstpitch) return; // why
 
@@ -1986,9 +2322,9 @@ void gpu_gl_texture_copy(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 size,
             tex_shadow_drop(dsttex);
             glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0,
                              (srcfb->height - dsttex->height - yoff) *
-                                 ctremu.videoscale,
-                             dsttex->width * ctremu.videoscale,
-                             dsttex->height * ctremu.videoscale, 0);
+                                 render_scale(),
+                             dsttex->width * render_scale(),
+                             dsttex->height * render_scale(), 0);
         } else {
             lwarnonce("unhandled texture copy case sp=%d sg=%d dp=%d dg=%d",
                       srcpitch, srcgap, dstpitch, dstgap);
@@ -2050,6 +2386,7 @@ void gpu_gl_texture_copy(GPU* gpu, u32 srcpaddr, u32 dstpaddr, u32 size,
 }
 
 void gpu_gl_clear_fb(GPU* gpu, u32 paddr, u32 endPaddr, u32 value, u32 datasz) {
+    packed_depth = nullptr;
     // some of the current gl state can affect gl clear
     // so we need to reset it
     gls_invalidate();
@@ -2707,6 +3044,124 @@ static inline void gls_VertexAttribPointer(GLuint a, GLint size, GLenum type, GL
 }
 // ---- end of the state cache ----
 
+// A D24S8 reinterpretation places stencil in red. Only use the compact
+// pass if every texture operand (including aliases) selects red.
+static bool stencil_inputs_only(GPU* gpu) {
+    if (!gpu->regs.lighting.disable) return false;
+    auto t = &gpu->regs.tex;
+    TexEnvRegs* stages[] = {&t->tev0, &t->tev1, &t->tev2, &t->tev3, &t->tev4, &t->tev5};
+    for (int i = 0; i < 6; i++) {
+        auto e = stages[i];
+        int src[] = {e->source.rgb0, e->source.rgb1, e->source.rgb2,
+                     e->source.a0, e->source.a1, e->source.a2};
+        int op[] = {e->operand.rgb0, e->operand.rgb1, e->operand.rgb2,
+                    e->operand.a0, e->operand.a1, e->operand.a2};
+        for (int j = 0; j < 6; j++)
+            if (src[j] >= TEVSRC_TEX0 && src[j] <= TEVSRC_TEX2 &&
+                (op[j] & ~1) != (j < 3 ? 4 : 2)) return false;
+    }
+    return true;
+}
+
+// D24S8 read as RGBA8. Avoid a synchronous depth download and re-upload.
+// Keep these GL objects outside the serialized GPU state.
+static bool pack_depth(GPU* gpu, FBInfo* fb, TexInfo* tex, int id, bool compact) {
+    // Only handle a full surface. Leave partial and differently sized reads on
+    // the PBO path.
+    if (!g_gls.vp_k || fb->width != tex->width || fb->height != tex->height)
+        return false;
+    if (!depth_pack.tried) {
+        depth_pack.tried = true;
+        if (getenv("SPIKE_PBO_DEPTH") ||
+            !SDL_GL_ExtensionSupported("GL_ARB_stencil_texturing"))
+            return false;
+        char* vs = "#version 330 core\n"
+                   "void main(){gl_Position=vec4((gl_VertexID==1)?3.0:-1.0,"
+                   "(gl_VertexID==2)?3.0:-1.0,0,1);}";
+        // Mirror the PBO's little-endian byte order [stencil, low, mid, high].
+        // Sample the two aspects separately, then apply the same texture
+        // swizzle.
+        char* fs[] = {
+            "#version 330 core\nuniform sampler2D src; out vec4 c;"
+            "void main(){float z=texelFetch(src,ivec2(gl_FragCoord.xy),0).r;"
+            "uint d=uint(roundEven(z*16777215.0));"
+            "c=vec4(0u,d&255u,(d>>8u)&255u,d>>16u)/255.0;}",
+            "#version 330 core\nuniform usampler2D src; out vec4 c;"
+            "void "
+            "main(){c=vec4(float(texelFetch(src,ivec2(gl_FragCoord.xy),0).r)/"
+            "255.0);}"};
+        for (int i = 0; i < 2; i++) {
+            GLuint p = depth_pack.prog[i] = glCreateProgram();
+            GLuint v = compile_shader(GL_VERTEX_SHADER, vs),
+                   f = compile_shader(GL_FRAGMENT_SHADER, fs[i]);
+            glAttachShader(p, v);
+            glAttachShader(p, f);
+            glLinkProgram(p);
+            glDeleteShader(v);
+            glDeleteShader(f);
+            GLint linked;
+            glGetProgramiv(p, GL_LINK_STATUS, &linked);
+            if (!linked) return false;
+            depth_pack.src[i] = glGetUniformLocation(p, "src");
+        }
+        glGenSamplers(1, &depth_pack.nearest);
+        glSamplerParameteri(depth_pack.nearest, GL_TEXTURE_MIN_FILTER,
+                            GL_NEAREST);
+        glSamplerParameteri(depth_pack.nearest, GL_TEXTURE_MAG_FILTER,
+                            GL_NEAREST);
+        glGenFramebuffers(1, &depth_pack.fbo);
+        fprintf(stderr, "D24GPU enabled\n");
+    }
+    if (!depth_pack.fbo) return false;
+    int w = fb->width * render_scale(), h = fb->height * render_scale();
+    glTexImage2D(GL_TEXTURE_2D, 0, compact ? GL_R8 : GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 nullptr);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depth_pack.fbo);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                           GL_TEXTURE_2D, tex->tex, 0);
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) !=
+        GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gpu->curfb->fbo);
+        return false;
+    }
+    GLint vp[4];
+    memcpy(vp, g_gls.vp, sizeof vp);
+    bool cull = g_gls.cap[gls_capi(GL_CULL_FACE)] == 1,
+         scissor = g_gls.cap[gls_capi(GL_SCISSOR_TEST)] == 1;
+    gls_Disable(GL_CULL_FACE);
+    gls_Disable(GL_SCISSOR_TEST);
+    gls_Disable(GL_DEPTH_TEST);
+    gls_Disable(GL_STENCIL_TEST);
+    gls_Disable(GL_BLEND);
+    gls_Disable(GL_COLOR_LOGIC_OP);
+    gls_Viewport(0, 0, w, h);
+    gls_BindVertexArray(gpu->gl.main_vao);
+    gls_BindTexture(GL_TEXTURE_2D, fb->depth_tex);
+    glBindSampler(id, depth_pack.nearest);
+    for (int i = compact ? 1 : 0; i < 2; i++) {
+        if (i)
+            glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE,
+                            GL_STENCIL_INDEX);
+        // Fill every channel in the first pass. The stencil pass replaces red.
+        gls_ColorMask(true, compact || !i, compact || !i, compact || !i);
+        glUseProgram(depth_pack.prog[i]);
+        glUniform1i(depth_pack.src[i], id);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE,
+                    GL_DEPTH_COMPONENT);
+    glBindSampler(id, 0);
+    gls_BindTexture(GL_TEXTURE_2D, tex->tex);
+    glTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_RGBA, texswizzle_d24s8);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gpu->curfb->fbo);
+    gls_Viewport(vp[0], vp[1], vp[2], vp[3]);
+    if (cull) gls_Enable(GL_CULL_FACE);
+    if (scissor) gls_Enable(GL_SCISSOR_TEST);
+    // The rest of the draw state is set after load_texture.
+    prog_unbind();
+    return true;
+}
+
 static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
                          u32 fmt) {
     // make sure we are binding to the correct texture
@@ -2873,7 +3328,27 @@ static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
     // Only read from a framebuffer if it has been modified since the last time, or if the texture
     // was just rebuilt from guest memory, which never holds what the GPU drew (Mario Kart 7 draws
     // its place sign once per place change: after a state load it stayed garbage until then).
-    if (fb && (fb->dirty || g_tex_creates != creates_before)) {
+    if (packed_depth == tex && (!copyDepthStencil || g_tex_creates != creates_before))
+        packed_depth = nullptr;
+    static bool packed_compact;
+    bool compact = copyDepthStencil && fb == gpu->curfb &&
+                   getenv("SPIKE_STENCIL_ONLY") && stencil_inputs_only(gpu);
+    bool reuse_depth = copyDepthStencil && fb == gpu->curfb && packed_depth == tex &&
+                       (!packed_compact || compact);
+    // A full, unmodified color surface can be sampled in place while a
+    // different framebuffer is bound for drawing. Keep the source dirty:
+    // the guest texture still needs a snapshot if the next draw aliases it.
+    bool borrow = sample_color && fb && fb->dirty && fb != gpu->curfb &&
+                  fb->color_tex && fb->color_tex != gpu->curfb->color_tex &&
+                  !copyDepth && !copyDepthStencil && !fb->shadowMap &&
+                  !regs->param.shadow && fb->color_paddr == tex->paddr &&
+                  fb->width == tex->width && fb->height == tex->height;
+    if (borrow) {
+        gls_BindTexture(GL_TEXTURE_2D, fb->color_tex);
+        tex->sampler_valid = false;
+        static unsigned samples;
+        if (!(samples++ % 4096)) fprintf(stderr, "Borrowed color %ux%u count %u\n", fb->width, fb->height, samples);
+    } else if (fb && !reuse_depth && (fb->dirty || g_tex_creates != creates_before)) {
         fb->dirty = false;
         linfo("rtt at %08x", fb->color_paddr);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fb->fbo);
@@ -2892,9 +3367,9 @@ static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
             // previously we copied the depth into the red color in the fs
             // but that drops precision from 24 to 8 bit
             glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 0,
-                             (fb->height - tex->height) * ctremu.videoscale,
-                             tex->width * ctremu.videoscale,
-                             tex->height * ctremu.videoscale, 0);
+                             (fb->height - tex->height) * render_scale(),
+                             tex->width * render_scale(),
+                             tex->height * render_scale(), 0);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE,
                             GL_COMPARE_REF_TO_TEXTURE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_GREATER);
@@ -2906,16 +3381,33 @@ static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
             // so this can be emulated by just providing the original depth
             // buffer
             glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, 0,
-                             (fb->height - tex->height) * ctremu.videoscale,
-                             tex->width * ctremu.videoscale,
-                             tex->height * ctremu.videoscale, 0);
+                             (fb->height - tex->height) * render_scale(),
+                             tex->width * render_scale(),
+                             tex->height * render_scale(), 0);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_NONE);
         } else if (copyDepthStencil) {
             // on macos at least there is no way to read the stencil
             // part of a texture except for reading back the raw data
             // this is pretty slow so its a setting
-            if (ctremu.reinterpretTexture) {
+            if (ctremu.reinterpretTexture && pack_depth(gpu, fb, tex, id, compact)) {
+                packed_compact = compact;
+                if (compact) {
+                    fb->dirty = true;
+                    static int count;
+                    if (!(count++ % 500)) fprintf(stderr,"Stencil-only pass %d\n", count);
+                }
+                packed_depth = fb == gpu->curfb ? tex : nullptr;
+            } else if (ctremu.reinterpretTexture) {
                 gls_BindBuffer(GL_PIXEL_PACK_BUFFER, gpu->gl.pbo);
+                // Only the fallback needs CPU readback storage. Grow it on
+                // demand instead of allocating another 9 MiB at each 3x switch.
+                GLsizeiptr src_bytes = picture_bytes(fb->width, fb->height, render_scale());
+                GLsizeiptr dst_bytes = picture_bytes(tex->width, tex->height, render_scale());
+                GLsizeiptr required = src_bytes > dst_bytes ? src_bytes : dst_bytes;
+                GLint64 capacity;
+                glGetBufferParameteri64v(GL_PIXEL_PACK_BUFFER, GL_BUFFER_SIZE, &capacity);
+                if (capacity < required)
+                    glBufferData(GL_PIXEL_PACK_BUFFER, required, nullptr, GL_STREAM_COPY);
                 gls_BindBuffer(GL_PIXEL_UNPACK_BUFFER, gpu->gl.pbo);
 
                 gls_BindTexture(GL_TEXTURE_2D, fb->depth_tex);
@@ -2923,8 +3415,8 @@ static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
                               GL_UNSIGNED_INT_24_8, nullptr);
                 gls_BindTexture(GL_TEXTURE_2D, tex->tex);
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                             tex->width * ctremu.videoscale,
-                             tex->height * ctremu.videoscale, 0, GL_RGBA,
+                             tex->width * render_scale(),
+                             tex->height * render_scale(), 0, GL_RGBA,
                              GL_UNSIGNED_INT_8_8_8_8_REV, nullptr);
 
                 gls_BindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -2934,9 +3426,9 @@ static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
             }
         } else {
             glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 0,
-                             (fb->height - tex->height) * ctremu.videoscale,
-                             tex->width * ctremu.videoscale,
-                             tex->height * ctremu.videoscale, 0);
+                             (fb->height - tex->height) * render_scale(),
+                             tex->width * render_scale(),
+                             tex->height * render_scale(), 0);
         }
     }
 
@@ -2955,7 +3447,8 @@ static void load_texture(GPU* gpu, FragConfig* fcfg, int id, TexUnitRegs* regs,
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LOD, regs->lod.max);
         return;
     }
-    tex->sampler_valid = true;
+    // Parameters below belong to the borrowed color attachment in this case.
+    tex->sampler_valid = !borrow;
     tex->sampler_param = sampler_param;
     tex->sampler_border = sampler_border;
     tex->sampler_lod = sampler_lod;
@@ -3134,6 +3627,61 @@ static const GLenum prim_mode[4] = {
 
 static const GLuint indextypes[2] = {GL_UNSIGNED_BYTE, GL_UNSIGNED_SHORT};
 
+// Draw to color alone so sampling the current stencil cannot feed back
+// into an attached depth buffer. Only red is consumed, with nearest taps.
+static bool stencil_draw(GPU* gpu, int nverts) {
+    auto t = &gpu->regs.tex;
+    auto r = &gpu->regs.fb;
+    FBInfo* fb = gpu->curfb;
+    if (nverts != 6 || !getenv("SPIKE_STENCIL_ONLY") || getenv("SPIKE_PBO_DEPTH") ||
+        !ctremu.reinterpretTexture || ctremu.ubershader ||
+        !t->config.tex0enable || !t->config.tex1enable || !t->config.tex2enable ||
+        t->config.tex3enable || t->tex0.param.type || !fb->depth_paddr ||
+        t->tex0.addr << 3 != fb->depth_paddr || fb->depth_fmt != 3 ||
+        !fb->dirty || fb->shadowMap || !fb->depth_tex || !fb->color_tex ||
+        t->tex0_fmt || t->tex1_fmt || t->tex2_fmt || r->color_op.frag_mode == 3 ||
+        r->stencil_test.enable || (r->perms.depthbuf.write && r->color_mask.depth) ||
+        (r->color_mask.depthtest && compare_func[r->color_mask.depthfunc] != GL_ALWAYS) ||
+        !stencil_inputs_only(gpu)) return false;
+    TexUnitRegs* units[] = {&t->tex0, &t->tex1, &t->tex2};
+    for (int i = 0; i < 3; i++) {
+        auto u = units[i];
+        if (u->addr != t->tex0.addr || u->width != fb->width || u->height != fb->height ||
+            u->param.min_filter || u->param.mag_filter || u->lod.min || u->lod.max ||
+            u->param.wrap_s != 2 || u->param.wrap_t != 2) return false;
+    }
+    // Keep ambiguous guest framebuffer aliases on the ordinary cache path.
+    if (LRU_find(gpu->fbs, fb->depth_paddr)) return false;
+    for (int i = 0; i < FB_MAX; i++) {
+        FBInfo* other = &gpu->fbs.d[i];
+        if (other == fb) break;
+        if (other->depth_paddr == fb->depth_paddr && other->depth_fmt == 3) return false;
+    }
+    if (!depth_pack.stencil_sampler) {
+        if (!SDL_GL_ExtensionSupported("GL_ARB_stencil_texturing")) return false;
+        glGenSamplers(1, &depth_pack.stencil_sampler);
+        glSamplerParameteri(depth_pack.stencil_sampler, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glSamplerParameteri(depth_pack.stencil_sampler, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glGenFramebuffers(1, &depth_pack.color_only);
+    }
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, depth_pack.color_only);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fb->color_tex, 0);
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb->fbo);
+        return false;
+    }
+    gls_ActiveTexture(GL_TEXTURE0);
+    gls_BindTexture(GL_TEXTURE_2D, fb->depth_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+    glBindSampler(0, depth_pack.stencil_sampler);
+    static bool logged;
+    if (!logged) {
+        fprintf(stderr, "Stencil taps active\n");
+        logged = true;
+    }
+    return true;
+}
+
 void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
     g_draws++;
     int nattrs = gpu->regs.geom.vsh_num_attr + 1;
@@ -3174,20 +3722,20 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
     // since the framebuffer texture may be taller than the current framebuffer,
     // we need to offset the Y value
     int vyoff = gpu->curfb->height - (gpu->regs.fb.dim.height + 1);
-    gls_Viewport(gpu->regs.raster.view_x * ctremu.videoscale,
-               (gpu->regs.raster.view_y + vyoff) * ctremu.videoscale,
-               2 * cvtf24(gpu->regs.raster.view_w) * ctremu.videoscale,
-               2 * cvtf24(gpu->regs.raster.view_h) * ctremu.videoscale);
+    gls_Viewport(gpu->regs.raster.view_x * render_scale(),
+               (gpu->regs.raster.view_y + vyoff) * render_scale(),
+               2 * cvtf24(gpu->regs.raster.view_w) * render_scale(),
+               2 * cvtf24(gpu->regs.raster.view_h) * render_scale());
     if (gpu->regs.raster.scissortest.enable) {
         gls_Enable(GL_SCISSOR_TEST);
-        gls_Scissor(gpu->regs.raster.scissortest.x1 * ctremu.videoscale,
-                  (gpu->regs.raster.scissortest.y1 + vyoff) * ctremu.videoscale,
+        gls_Scissor(gpu->regs.raster.scissortest.x1 * render_scale(),
+                  (gpu->regs.raster.scissortest.y1 + vyoff) * render_scale(),
                   (gpu->regs.raster.scissortest.x2 + 1 -
                    gpu->regs.raster.scissortest.x1) *
-                      ctremu.videoscale,
+                      render_scale(),
                   (gpu->regs.raster.scissortest.y2 + 1 -
                    gpu->regs.raster.scissortest.y1) *
-                      ctremu.videoscale);
+                      render_scale());
     } else {
         gls_Disable(GL_SCISSOR_TEST);
     }
@@ -3202,22 +3750,25 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
 
     // textures
     fcfg.texconfig.w = gpu->regs.tex.config.raw;
-    if (gpu->regs.tex.config.tex0enable) {
-        load_texture(gpu, &fcfg, 0, &gpu->regs.tex.tex0,
-                     gpu->regs.tex.tex0_fmt);
-        fcfg.tex0type = gpu->regs.tex.tex0.param.type;
-        fcfg.shadowPerspective = !gpu->regs.tex.tex0_shadow.perspective;
-        fbuf.shadowBias = (float) gpu->regs.tex.tex0_shadow.bias / BIT(23);
-        fbuf.shadowMax = cvtf16(gpu->regs.fb.shadow.max);
-        fbuf.shadowRamp = cvtf16(gpu->regs.fb.shadow.ramp);
-    }
-    if (gpu->regs.tex.config.tex1enable) {
-        load_texture(gpu, &fcfg, 1, &gpu->regs.tex.tex1,
-                     gpu->regs.tex.tex1_fmt);
-    }
-    if (gpu->regs.tex.config.tex2enable) {
-        load_texture(gpu, &fcfg, 2, &gpu->regs.tex.tex2,
-                     gpu->regs.tex.tex2_fmt);
+    bool stencil = stencil_draw(gpu, nverts);
+    if (!stencil) {
+        if (gpu->regs.tex.config.tex0enable) {
+            load_texture(gpu, &fcfg, 0, &gpu->regs.tex.tex0,
+                         gpu->regs.tex.tex0_fmt);
+            fcfg.tex0type = gpu->regs.tex.tex0.param.type;
+            fcfg.shadowPerspective = !gpu->regs.tex.tex0_shadow.perspective;
+            fbuf.shadowBias = (float) gpu->regs.tex.tex0_shadow.bias / BIT(23);
+            fbuf.shadowMax = cvtf16(gpu->regs.fb.shadow.max);
+            fbuf.shadowRamp = cvtf16(gpu->regs.fb.shadow.ramp);
+        }
+        if (gpu->regs.tex.config.tex1enable) {
+            load_texture(gpu, &fcfg, 1, &gpu->regs.tex.tex1,
+                         gpu->regs.tex.tex1_fmt);
+        }
+        if (gpu->regs.tex.config.tex2enable) {
+            load_texture(gpu, &fcfg, 2, &gpu->regs.tex.tex2,
+                         gpu->regs.tex.tex2_fmt);
+        }
     }
 
     if (gpu->regs.tex.config.tex3enable) {
@@ -3295,6 +3846,19 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
         gls_LogicOp(logic_ops[gpu->regs.fb.logic_op]);
     }
 
+    // Bypass fixed-function operations that only copy the fragment.
+    if (simple_state) {
+        auto bf = gpu->regs.fb.blend_func;
+        if (gpu->regs.fb.color_op.blend_mode) {
+            if (blend_eq[bf.rgb_eq] == GL_FUNC_ADD && blend_eq[bf.a_eq] == GL_FUNC_ADD &&
+                blend_func[bf.rgb_src] == GL_ONE && blend_func[bf.rgb_dst] == GL_ZERO &&
+                blend_func[bf.a_src] == GL_ONE && blend_func[bf.a_dst] == GL_ZERO)
+                gls_Disable(GL_BLEND);
+        } else if (logic_ops[gpu->regs.fb.logic_op] == GL_COPY) {
+            gls_Disable(GL_COLOR_LOGIC_OP);
+        }
+    }
+
     // alpha test
     fcfg.alphatest = gpu->regs.fb.alpha_test.enable;
     if (gpu->regs.fb.alpha_test.enable) {
@@ -3358,6 +3922,16 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
         gls_DepthMask(true);
     } else {
         gpu->curfb->shadowMap = false;
+    }
+
+    // A fullscreen pass that always passes depth and cannot write it
+    // does not need to read the depth attachment.
+    if (simple_state && !gpu->curfb->shadowMap &&
+        !gpu->regs.fb.stencil_test.enable &&
+        (!gpu->regs.fb.perms.depthbuf.write || !gpu->regs.fb.color_mask.depth) &&
+        (!gpu->regs.fb.color_mask.depthtest ||
+         compare_func[gpu->regs.fb.color_mask.depthfunc] == GL_ALWAYS)) {
+        gls_Disable(GL_DEPTH_TEST);
     }
 
     // lighting params
@@ -3487,9 +4061,10 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
     if (ctremu.ubershader) {
         fsrc = g_pb.uber_fs;
     } else {
-        u64 hash = gpu_hash_fs(&fcfg);
+        u64 hash = stencil ? XXH3_64bits_withSeed(&fcfg, sizeof fcfg, 0x53544e43)
+                           : gpu_hash_fs(&fcfg);
         fsrc = src_find(g_pb.fsrc, hash);
-        if (!fsrc) fsrc = src_add(g_pb.fsrc, hash, shader_gen_fs(&fcfg), false);
+        if (!fsrc) fsrc = src_add(g_pb.fsrc, hash, shader_gen_fs(&fcfg, stencil), false);
     }
 
     // finally get the program. One that is still building is waited for: a draw
@@ -3523,7 +4098,7 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
         // exact one), and a frame drawn wholly with it does not finish before the kernel's
         // 500 ms job timeout. So it stands in for a new material or two in the middle of
         // play; a burst of them (a track loading) waits for the exact programs as before.
-        if (g_uber_on > 0 && fsrc != g_pb.uber_fs && g_pb.nhot <= 2 &&
+        if (!stencil && g_uber_on > 0 && fsrc != g_pb.uber_fs && g_pb.nhot <= 2 &&
             !(fcfg.texconfig.tex0enable && fcfg.tex0type == 2)) {
             ue = prog_find(vsrc, g_pb.uber_fs);
             if (ue && atomic_load_explicit(&ue->state, memory_order_acquire) != 2) ue = nullptr;
@@ -3688,5 +4263,16 @@ void gpu_gl_draw(GPU* gpu, bool elements, bool immediate, DrawSnap* snap) {
         glDrawArrays(prim_mode[primMode], 0, nverts);
     }
 
+    if (stencil) {
+        gls_ActiveTexture(GL_TEXTURE0);
+        glTexParameteri(GL_TEXTURE_2D, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_DEPTH_COMPONENT);
+        glBindSampler(0, 0);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, gpu->curfb->fbo);
+    }
+    if (gpu->curfb->shadowMap || (gpu->regs.fb.perms.depthbuf.write &&
+        (gpu->regs.fb.color_mask.depth || (gpu->regs.fb.stencil_test.enable &&
+         gpu->regs.fb.stencil_test.bufmask &&
+         (gpu->regs.fb.stencil_op.fail || gpu->regs.fb.stencil_op.zfail ||
+          gpu->regs.fb.stencil_op.zpass))))) packed_depth = nullptr;
     gpu->curfb->dirty = true;
 }

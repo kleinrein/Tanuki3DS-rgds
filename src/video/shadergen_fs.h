@@ -196,7 +196,7 @@ typedef struct _FSHCacheEntry {
     struct _FSHCacheEntry *next, *prev;
 } FSHCacheEntry;
 
-char* shader_gen_fs(FragConfig* fcfg);
+char* shader_gen_fs(FragConfig* fcfg, bool stencil);
 // one shader for every configuration, which it reads from the FragConfig block
 char* shader_gen_uber_fs(void);
 // what the FragConfig block of that shader takes: the struct, padded to the

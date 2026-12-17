@@ -26,7 +26,8 @@ typedef struct _ProgCacheEntry {
 typedef struct {
     GLuint main_vao;
     GLuint main_vbo;
-    GLuint main_program;
+    GLuint main_program, linear_program, sharp_program;
+    GLint footprint_location;
 
     GLuint gpu_vao_sw;
     GLuint gpu_vao_hw;
@@ -128,8 +129,9 @@ extern u64 g_ns_texdiff;
 void gpu_gl_shadows_drop(GPU* gpu);
 // spike: present sets, copies of the two screens handed from the renderer thread to the present thread
 void gpu_gl_present_direct(bool on, int (*busy)(int* out));
+void gpu_gl_bench_mode(bool exchange);
 void gpu_gl_present_finish(GLState* state, int sets[2]);
-void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao);
+void gpu_gl_present_draw(GLState* state, const int sets[2], GLuint vao, bool wait, bool cropped);
 void gpu_gl_present_done(const int sets[2]);
 extern u64 g_gpu_ns;
 extern int g_gpu_n;

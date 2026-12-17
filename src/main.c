@@ -21,6 +21,7 @@
 #include "emulator.h"
 #include "gui.h"
 #include "video/renderer_gl.h"
+#include "video/gpu_hash.h"
 
 #ifdef _WIN32
 #define realpath(a, b) _fullpath(b, a, 4096)
@@ -271,7 +272,7 @@ static SDL_GLContext g_glctx;
 static Uint64 g_present_ns[2][2];
 static int g_present_n;
 static void worker_bind(bool on);
-static void worker_present(int w, int h);
+static void worker_present(int w, int h, bool full_rate);
 
 void rgds_worker_restart() {
     gpu_worker_start(&ctremu.system.gpu, worker_bind, worker_present);
@@ -359,11 +360,25 @@ static struct {
     Uint64 started;           // when the present thread began, for the "Preparing graphics" card
     int prep_tick;
     // spike: the cadence for games that present every other refresh (see present_main)
-    Uint64 pending_t;         // when the renderer handed the pending frame over
+    bool pending_full_rate;
+    Uint64 last_submit, submit_interval; // renderer cadence before queue replacement
     Uint64 flip0;             // when the first panel's last flip returned
     _Atomic int held;         // frames held back for the second refresh, per stats window
     _Atomic int flips[3];     // gaps between first-panel flips of 1, 2 and 3+ refreshes
 } g_pt = {.pending = -1, .inuse = -1, .mu = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+// At higher internal resolutions on the Plus the two swaps can take longer
+// than a refresh. Let the worker skip a draw before the GPU queue fills up.
+static bool present_backlog(void) {
+    static int enabled = -1;
+    if (enabled < 0) enabled = getenv("SPIKE_NOBACKPRESSURE") == nullptr;
+    if (!enabled || !g_pt.on || render_scale() < 2 || ctremu.windowW != 1024 ||
+        ctremu.windowH != 768 || ctremu.fastforward) return false;
+    pthread_mutex_lock(&g_pt.mu);
+    bool pending = g_pt.pending >= 0;
+    pthread_mutex_unlock(&g_pt.mu);
+    return pending;
+}
 
 // renderer thread: the sets a queued or drawing frame still refers to
 static int present_busy_sets(int* out) {
@@ -381,7 +396,81 @@ static int present_busy_sets(int* out) {
     return n;
 }
 
+static const char* bench_layout;
+static bool bench_hash, bench_capture, stacked;
+static SDL_Window* bench_window;
+static bool bench_drain;
+static int bench_completed;
+
+// Called after the worker has queued the last frame in a measurement window.
+static void bench_wait_present(bool finish) {
+    if (!bench_window) return;
+    pthread_mutex_lock(&g_pt.mu);
+    bench_drain = finish;
+    pthread_cond_broadcast(&g_pt.cv);
+    while (g_pt.pending >= 0 || g_pt.inuse >= 0 || bench_drain)
+        pthread_cond_wait(&g_pt.cv, &g_pt.mu);
+    pthread_mutex_unlock(&g_pt.mu);
+}
+
+// The menu issues this between guest frames. Join the producer before
+// waiting for its final pair. Keep the surfaces and both contexts alive.
+bool rgds_change_scale(int quarters) {
+    if (!quarters || !gpu_worker_on()) return false;
+    if (quarters == render_scale() * 4) return true;
+    gpu_worker_stop();
+    if (g_pt.on) {
+        pthread_mutex_lock(&g_pt.mu);
+        while (g_pt.pending >= 0 || g_pt.inuse >= 0)
+            pthread_cond_wait(&g_pt.cv, &g_pt.mu);
+    }
+    extern bool gpu_gl_resize(GPU*, int);
+    bool ok = gpu_gl_resize(&ctremu.system.gpu, quarters);
+    if (g_pt.on) pthread_mutex_unlock(&g_pt.mu);
+    rgds_worker_restart();
+    spike_logf("spike live scale %g applied=%d\n", render_scale(), ok);
+    return ok;
+}
+
+static void bench_draw_panels(int w, int h, const int* sets, GLuint vao) {
+    GLState* state = &ctremu.system.gpu.gl;
+    for (int panel = 0; panel < 2; panel++) {
+        rgds_bridge_layout(panel, &ctremu.screens[SCREEN_TOP], &ctremu.screens[SCREEN_BOT]);
+        if (sets) gpu_gl_present_draw(state, sets, vao, panel == 0, false);
+        else render_gl_main(state);
+        spike_tag = panel ? "b" : "t";
+        spike_noquit = !panel;
+        if (bench_hash) {
+            static u8 pixels[1024 * 768 * 4];
+            if (w != 1024 || h != 768) exit(2);
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            if (glGetError() != GL_NO_ERROR) exit(2);
+            fprintf(stderr, "PANEL_HASH %d%s %016llx\n", spike_frame, spike_tag,
+                    (unsigned long long)XXH3_64bits(pixels, sizeof pixels));
+        } else if (bench_capture) {
+            spike_frame_done(w, h);
+        }
+        // present_done flushes the second draw together with the reuse fence.
+        if (!panel || !sets) glFlush();
+    }
+}
+
+static bool plane_output;
+static int plane_scale(void) {
+    if (!plane_output || !rgds_bridge_plane_ok()) return 0;
+    const int q = (int)(render_scale() * 4);
+    if (q < 4 || q > 12) return 0;
+    bool ready = true;
+    for (int i = 0; i < 2; i++) {
+        SDL_PropertiesID p = SDL_GetWindowProperties(i ? g_window2 : g_window);
+        SDL_SetNumberProperty(p, "rgds.request", q);
+        if (SDL_GetNumberProperty(p, "rgds.approved", 0) != q) ready = false;
+    }
+    return ready ? q : 0;
+}
+
 static void present_panels(const int sets[2], int w, int h) {
+    int q = plane_scale();
     renderer_gl_set_filter(&ctremu.system.gpu.gl, rgds_bridge_filter());
     static int order = -1;
     if (order < 0) order = getenv("SPIKE_SWAP_BT") ? 1 : 0;
@@ -391,7 +480,13 @@ static void present_panels(const int sets[2], int w, int h) {
         Uint64 t0 = SDL_GetTicksNS();
         SDL_GL_MakeCurrent(window, g_pt.ctx);
         rgds_bridge_layout(panel, &ctremu.screens[SCREEN_TOP], &ctremu.screens[SCREEN_BOT]);
-        gpu_gl_present_draw(&ctremu.system.gpu.gl, sets, g_pt.vao);
+        if (plane_output) SDL_SetNumberProperty(SDL_GetWindowProperties(window), "rgds.crop", q);
+        if (q) {
+            int height = 60 * q;
+            ctremu.screens[SCREEN_TOP] = panel ? (Rect){} : (Rect){0, (768-height)/2, 100*q, height};
+            ctremu.screens[SCREEN_BOT] = panel ? (Rect){0, (768-height)/2, 80*q, height} : (Rect){};
+        }
+        gpu_gl_present_draw(&ctremu.system.gpu.gl, sets, g_pt.vao, step == 0, q != 0);
         rgds_bridge_panel(panel);
         spike_tag = panel ? "b" : "t";
         spike_noquit = !step;
@@ -423,16 +518,20 @@ static void present_panels(const int sets[2], int w, int h) {
 // last flip has passed is held until 23 ms after that flip, and its swap lands on the second.
 // Costs up to one refresh of latency in such a game, nothing in a 60 fps one. SPIKE_NOCADENCE=1
 // turns it off.
-static void present_cadence(Uint64 arrived) {
-    static int on = -1;
-    static Uint64 last_arrival, arrival_avg;
-    if (on < 0) on = getenv("SPIKE_NOCADENCE") == nullptr;
-    if (last_arrival && arrived > last_arrival) {
-        Uint64 gap = arrived - last_arrival;
+// Sample every hand-off under g_pt.mu. Sampling only frames taken by the display
+// thread mistakes backpressure for a 30 Hz game and can sustain its own slowdown.
+static void present_submitted(Uint64 now) {
+    if (g_pt.last_submit) {
+        Uint64 gap = now - g_pt.last_submit;
         if (gap > 100 * 1000000ull) gap = 100 * 1000000ull;
-        arrival_avg += ((s64) gap - (s64) arrival_avg) / 8;
+        g_pt.submit_interval += ((s64) gap - (s64) g_pt.submit_interval) / 8;
     }
-    last_arrival = arrived;
+    g_pt.last_submit = now;
+}
+
+static void present_cadence(Uint64 arrival_avg) {
+    static int on = -1;
+    if (on < 0) on = getenv("SPIKE_NOCADENCE") == nullptr;
     if (!on || !g_pt.flip0) return;
     bool every_other = arrival_avg > 26 * 1000000ull && arrival_avg < 42 * 1000000ull;
     if (!every_other) return;
@@ -466,6 +565,7 @@ static void present_preparing() {
         // a core context draws nothing without a vertex array: the game's frames bind this one, and before
         // the first of them nothing has, so the card was dropped until the game's own picture came up
         glBindVertexArray(g_pt.vao);
+        if (plane_output) SDL_SetNumberProperty(SDL_GetWindowProperties(window), "rgds.crop", 0);
         rgds_bridge_preparing(panel, g_pt.prep_tick);
         SDL_GL_SwapWindow(window);
     }
@@ -479,14 +579,32 @@ static void* present_main(void* arg) {
         CPU_SET(1, &set);
         pthread_setaffinity_np(pthread_self(), sizeof set, &set);
     }
-    if (!SDL_GL_MakeCurrent(g_window, g_pt.ctx)) {
+    if (!SDL_GL_MakeCurrent(bench_window ? bench_window : g_window, g_pt.ctx)) {
         fprintf(stderr, "spike present thread: %s\n", SDL_GetError());
+        if (bench_window) exit(2);
         return nullptr;
+    }
+    if (bench_window && !glIsProgram(ctremu.system.gpu.gl.main_program)) {
+        fprintf(stderr, "Offscreen contexts do not share programs\n");
+        exit(2);
     }
     glGenVertexArrays(1, &g_pt.vao);
     for (;;) {
         pthread_mutex_lock(&g_pt.mu);
         while (g_pt.pending < 0) {
+            if (bench_window) {
+                if (bench_drain) {
+                    glFinish();
+                    if (glGetError() != GL_NO_ERROR) {
+                        fprintf(stderr, "Offscreen presentation GL error\n");
+                        exit(2);
+                    }
+                    bench_drain = false;
+                    pthread_cond_broadcast(&g_pt.cv);
+                }
+                pthread_cond_wait(&g_pt.cv, &g_pt.mu);
+                continue;
+            }
             struct timespec until;
             clock_gettime(CLOCK_REALTIME, &until);
             until.tv_nsec += 100 * 1000000L;
@@ -502,17 +620,28 @@ static void* present_main(void* arg) {
         }
         int sets[2] = {g_pt.pending_sets[0], g_pt.pending_sets[1]};
         int w = g_pt.pending_w, h = g_pt.pending_h;
-        Uint64 arrived = g_pt.pending_t;
+        // Skipping draws can make a 60 Hz game look like a 30 Hz game.
+        Uint64 interval = g_pt.pending_full_rate ? 0 : g_pt.submit_interval;
+        // A renderer already missing the two-refresh deadline cannot
+        // recover if we hold its next pair for another refresh.
+        if (render_scale() >= 2 && interval > 34 * 1000000ull) interval = 0;
         g_pt.pending = -1;
         g_pt.inuse = 1;
         g_pt.inuse_sets[0] = sets[0];
         g_pt.inuse_sets[1] = sets[1];
+        pthread_cond_broadcast(&g_pt.cv);
         pthread_mutex_unlock(&g_pt.mu);
-        present_cadence(arrived);
-        present_panels(sets, w, h);
+        if (bench_window) {
+            bench_draw_panels(w, h, sets, g_pt.vao);
+        } else {
+            present_cadence(interval);
+            present_panels(sets, w, h);
+        }
         gpu_gl_present_done(sets);
         pthread_mutex_lock(&g_pt.mu);
         g_pt.inuse = -1;
+        if (bench_window) bench_completed++;
+        pthread_cond_broadcast(&g_pt.cv);
         pthread_mutex_unlock(&g_pt.mu);
         atomic_fetch_add(&g_pt.presented, 1);
         Uint64 now = SDL_GetTicksNS();
@@ -526,9 +655,12 @@ static void* present_main(void* arg) {
 
 static void present_thread_start() {
     if (!g_pt.ctx) return;
-    gpu_gl_present_direct(true, present_busy_sets);
+    gpu_gl_present_direct(!bench_window, present_busy_sets);
     g_pt.started = SDL_GetTicksNS();
-    pthread_create(&g_pt.thread, nullptr, present_main, nullptr);
+    if (pthread_create(&g_pt.thread, nullptr, present_main, nullptr)) {
+        fprintf(stderr, "Failed to start presentation thread\n");
+        exit(2);
+    }
     g_pt.on = true;
 }
 
@@ -561,11 +693,20 @@ static void spike_prof_term(int sig) {
 }
 
 static void worker_bind(bool on) {
-    // with the present thread the renderer draws into framebuffer objects only, so it holds no surface
-    if (g_pt.on) SDL_GL_MakeCurrent(on ? nullptr : g_window, on ? g_glctx : nullptr);
-    else SDL_GL_MakeCurrent(g_window, on ? g_glctx : nullptr);
+    // A physical presenter takes both surfaces. Offscreen threads each have their own.
+    SDL_Window* window = g_pt.on && !bench_window && on ? nullptr : g_window;
+    if (!SDL_GL_MakeCurrent(window, on ? g_glctx : nullptr) && bench_layout) exit(2);
 }
-static void worker_present(int w, int h) {
+static void worker_present(int w, int h, bool full_rate) {
+    if (bench_layout && !bench_window) {
+        GLState* state = &ctremu.system.gpu.gl;
+        bool handoff = strcmp(bench_layout, "inline") != 0;
+        int sets[2];
+        if (handoff) gpu_gl_present_finish(state, sets);
+        bench_draw_panels(w, h, handoff ? sets : nullptr, state->main_vao);
+        if (handoff) gpu_gl_present_done(sets);
+        return;
+    }
     // spike: SPIKE_PROF_WORKER=1 with SPIKE_PROF_FROM samples this (the renderer) thread's stacks
     if ((getenv("SPIKE_PROF_WORKER") || getenv("SPIKE_PROF_GL")) && getenv("SPIKE_PROF_FROM") &&
         spike_frame >= atoi(getenv("SPIKE_PROF_FROM"))) {
@@ -587,13 +728,30 @@ static void worker_present(int w, int h) {
         int sets[2];
         gpu_gl_present_finish(&ctremu.system.gpu.gl, sets);
         pthread_mutex_lock(&g_pt.mu);
+        // At high scales a producer that keeps overwriting a queued pair can
+        // starve both panel swaps. Let the consumer take the pair before
+        // submitting another one. Keep the wait bounded during shutdown.
+        if (bench_window) {
+            while (g_pt.pending >= 0) pthread_cond_wait(&g_pt.cv, &g_pt.mu);
+        } else if (g_pt.pending >= 0 && (render_scale() > 2 || (!full_rate && render_scale() == 2))) {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 150000000L;
+            if (until.tv_nsec >= 1000000000L) {
+                until.tv_nsec -= 1000000000L;
+                ++until.tv_sec;
+            }
+            while (g_pt.pending >= 0)
+                if (pthread_cond_timedwait(&g_pt.cv, &g_pt.mu, &until)) break;
+        }
         if (g_pt.pending >= 0) atomic_fetch_add(&g_pt.dropped, 1);
         g_pt.pending = 1;
         g_pt.pending_sets[0] = sets[0];
         g_pt.pending_sets[1] = sets[1];
         g_pt.pending_w = w;
         g_pt.pending_h = h;
-        g_pt.pending_t = SDL_GetTicksNS();
+        present_submitted(SDL_GetTicksNS());
+        g_pt.pending_full_rate = full_rate;
         pthread_cond_signal(&g_pt.cv);
         pthread_mutex_unlock(&g_pt.mu);
         return;
@@ -628,7 +786,25 @@ static void worker_present(int w, int h) {
         return;
     }
     render_gl_main(&ctremu.system.gpu.gl);
-    if (!ctremu.pause) spike_frame_done(w, h);
+    if (stacked) {
+        // Offscreen swaps do not provide backpressure. Limit outstanding work
+        // to three frames so a fast boot scene cannot fill the device's RAM.
+        static GLsync queue[3];
+        static unsigned slot;
+        if (queue[slot]) {
+            GLenum r = glClientWaitSync(queue[slot], GL_SYNC_FLUSH_COMMANDS_BIT, 5000000000ull);
+            if (r == GL_WAIT_FAILED || r == GL_TIMEOUT_EXPIRED) {
+                fprintf(stderr, "Offscreen frame fence failed\n");
+                exit(2);
+            }
+            glDeleteSync(queue[slot]);
+        }
+        queue[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        if (!queue[slot]) exit(2);
+        slot = (slot + 1) % 3;
+        glFlush();
+    }
+    if (!ctremu.pause && (!stacked || bench_capture)) spike_frame_done(w, h);
     SDL_GL_SwapWindow(g_window);
 }
 
@@ -991,6 +1167,10 @@ void update_input() {
             if (!strcmp(k, "DOWN")) btn.down = 1;
             if (!strcmp(k, "ZL")) zl = true;
             if (!strcmp(k, "ZR")) zr = true;
+            if (!strcmp(k, "SL")) cx = -INT16_MAX;
+            if (!strcmp(k, "SR")) cx = INT16_MAX;
+            if (!strcmp(k, "SU")) cy = INT16_MAX;
+            if (!strcmp(k, "SD")) cy = -INT16_MAX;
             if (!strcmp(k, "CLEFT")) rx = -INT16_MAX;
             if (!strcmp(k, "CRIGHT")) rx = INT16_MAX;
             if (!strcmp(k, "CUP")) ry = INT16_MAX;
@@ -1016,7 +1196,7 @@ void update_input() {
         }
     }
     int tx = xf, ty = yf;
-    if (g_window2) pressed = false; // read from the panel itself below
+    if (g_window2 || bench_layout) pressed = false; // read from the panel itself below
 
     if (pressed) {
         tx -= ctremu.screens[SCREEN_BOT].x;
@@ -1165,6 +1345,8 @@ static void SDLCALL spike_postmix(void* user, const SDL_AudioSpec* spec, float* 
 }
 
 // spike: a recording of what the DSP hands over, to tell its own clicks from playback's
+static unsigned bench_ticks;
+
 void audio_callback(s16 (*samples)[2], u32 count) {
     static FILE* wav;
     static int wav_tried;
@@ -1173,7 +1355,7 @@ void audio_callback(s16 (*samples)[2], u32 count) {
         if (getenv("SPIKE_WAV")) wav = fopen(getenv("SPIKE_WAV"), "wb");
     }
     if (wav) fwrite(samples, 4, count, wav);
-    if (ctremu.fastforward || ctremu.mute) return;
+    if (bench_ticks || ctremu.fastforward || ctremu.mute) return;
     SDL_PutAudioStreamData(g_audio, samples, count * 2 * sizeof(s16));
 }
 
@@ -1228,12 +1410,12 @@ int main(int argc, char** argv) {
     emulator_init();
     // Build the requested presentation shader once, before the first swap.
     if (getenv("SPIKE_PANELS")) ctremu.outputfilter = rgds_bridge_filter();
-    // spike: the internal resolution per game, from the launcher (RGDS_3DS_SCALE=1..4); the ini's
-    // VideoScale otherwise
-    if (getenv("RGDS_3DS_SCALE")) {
-        int sc = atoi(getenv("RGDS_3DS_SCALE"));
-        if (sc >= 1 && sc <= 4) ctremu.videoscale = sc;
-        spike_logf("spike internal scale %d\n", ctremu.videoscale);
+    const char* scale = getenv("RGDS_3DS_SCALE");
+    if (scale) {
+        rgds_quarters = rgds_scale_quarters(scale);
+        if (!strcmp(scale, "4")) rgds_quarters = 16; // legacy developer probe
+        if (!rgds_quarters) return 2;
+        spike_logf("spike internal scale %g\n", render_scale());
     }
 
     if (romfile_arg) {
@@ -1241,9 +1423,53 @@ int main(int argc, char** argv) {
         free(romfile_arg);
     }
 
+    // Throughput test: never open a panel or audio device, even if a caller
+    // forgets the driver overrides. Keep all emulated frames and DSP work.
+    const char* bench = getenv("SPIKE_CORE_BENCH");
+    bench_layout = getenv("SPIKE_BENCH_PANELS");
+    // Keep the 800x960 output and boot interval fixed across internal scales.
+    stacked = getenv("SPIKE_BENCH_STACKED") != nullptr;
+    if (stacked && (!bench || bench_layout || render_scale() < 2 || render_scale() > 3 ||
+                    getenv("RGDS_NATIVE_AUTOLOAD") || strcmp(bench, "1200"))) {
+        fprintf(stderr, "STACKED requires CORE_BENCH=1200, scale 2..3 and a fresh boot\n");
+        return 2;
+    }
+    bool shared = bench_layout && (!strcmp(bench_layout, "shared-copy") ||
+                                   !strcmp(bench_layout, "shared-exchange"));
+    if (getenv("SPIKE_BENCH_HASH") && !bench_layout) {
+        fprintf(stderr, "SPIKE_BENCH_HASH requires SPIKE_BENCH_PANELS\n");
+        return 2;
+    }
+    if (bench_layout && (!bench || !getenv("SPIKE_PANELS") || getenv("SPIKE_PRESENT_DIRECT") ||
+                         (!shared && strcmp(bench_layout, "copy") && strcmp(bench_layout, "inline") &&
+                          strcmp(bench_layout, "exchange")))) {
+        fprintf(stderr, "SPIKE_BENCH_PANELS requires CORE_BENCH, PANELS and a valid layout\n");
+        return 2;
+    }
+    if (bench) {
+        char* end;
+        unsigned long ticks = strtoul(bench, &end, 10);
+        if (!ctremu.romfilenoext || *end || !ticks || ticks > 1000000 || !getenv("SPIKE_NOGUI") ||
+            getenv("SPIKE_SKIPDRAW") || getenv("SPIKE_TINYSCISSOR") ||
+            getenv("SPIKE_SKIP") || getenv("SPIKE_QUIT_AT") || getenv("SPIKE_NOWORKER")) {
+            fprintf(stderr, "SPIKE_CORE_BENCH needs a ROM, 1..1000000 ticks, NOGUI and full rendering without QUIT_AT\n");
+            return 2;
+        }
+        bench_ticks = ticks;
+        if (!SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "offscreen", SDL_HINT_OVERRIDE) ||
+            !SDL_SetHintWithPriority(SDL_HINT_AUDIO_DRIVER, "dummy", SDL_HINT_OVERRIDE)) {
+            fprintf(stderr, "cannot force offscreen video and dummy audio\n");
+            return 2;
+        }
+    }
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMEPAD |
              SDL_INIT_CAMERA);
 
+    if (bench_ticks && (!SDL_GetCurrentVideoDriver() || strcmp(SDL_GetCurrentVideoDriver(), "offscreen") ||
+                        !SDL_GetCurrentAudioDriver() || strcmp(SDL_GetCurrentAudioDriver(), "dummy"))) {
+        fprintf(stderr, "offscreen video and dummy audio required\n");
+        return 2;
+    }
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
@@ -1256,7 +1482,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < ndisplays; i++) {
         fprintf(stderr, "spike display %d: %s\n", i, SDL_GetDisplayName(displays[i]));
     }
-    if (getenv("SPIKE_PANELS") && ndisplays >= 2) {
+    if (!bench_ticks && getenv("SPIKE_PANELS") && ndisplays >= 2) {
         // RG DS OS: DSI-2 is the top panel (SDL_KMSDRM_FIRST in its session script)
         int top = getenv("SPIKE_TOP_DISPLAY") ? atoi(getenv("SPIKE_TOP_DISPLAY")) : 1;
         for (int i = 0; i < 2; i++) {
@@ -1273,8 +1499,15 @@ int main(int argc, char** argv) {
             SDL_SetNumberProperty(p, SDL_PROP_WINDOW_CREATE_HEIGHT_NUMBER, ph);
             SDL_SetBooleanProperty(p, SDL_PROP_WINDOW_CREATE_OPENGL_BOOLEAN, true);
             SDL_SetBooleanProperty(p, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN, true);
+            if (!i) {
+                plane_output = pw == 1024 && ph == 768 &&
+                               SDL_GetHintBoolean("RGDS_PANEL_SCALE", true) &&
+                               !strcmp(SDL_GetCurrentVideoDriver(), "kmsdrm");
+                if (plane_output) SDL_SetHint("RGDS_WIDE_BUFFER", "1");
+            }
             SDL_Window* w = SDL_CreateWindowWithProperties(p);
             SDL_DestroyProperties(p);
+            if (w && plane_output) SDL_SetNumberProperty(SDL_GetWindowProperties(w),"rgds.panel",i+1);
             if (i == 0) g_window = w;
             else g_window2 = w;
             fprintf(stderr, "spike window %d on display %u: %p\n", i, d, (void*) w);
@@ -1285,6 +1518,17 @@ int main(int argc, char** argv) {
             rgds_bridge_set_panel(pw, ph);
         }
     } else {
+        if (stacked) {
+            ctremu.windowW = 800;
+            ctremu.windowH = 960;
+            ctremu.viewlayout = LAYOUT_DEFAULT;
+            ctremu.swapscreens = false;
+            emulator_calc_viewports();
+        } else if (bench_layout) {
+            ctremu.windowW = 1024;
+            ctremu.windowH = 768;
+            rgds_bridge_set_panel(1024, 768);
+        }
         g_window = SDL_CreateWindow("Tanuki3DS", ctremu.windowW, ctremu.windowH,
                                     SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
         SDL_SetWindowPosition(g_window, SDL_WINDOWPOS_CENTERED,
@@ -1304,7 +1548,7 @@ int main(int argc, char** argv) {
 
     gladLoadGLLoader((void*) SDL_GL_GetProcAddress);
 
-    if (getenv("SPIKE_NOGUI") && !getenv("SPIKE_NOASYNC")) {
+    if (!bench_ticks && getenv("SPIKE_NOGUI") && !getenv("SPIKE_NOASYNC")) {
         extern void (*gpu_gl_helper_bind)(void);
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
         ntasks = list_tasks(tasks, 256);
@@ -1333,7 +1577,19 @@ int main(int argc, char** argv) {
             gpu_gl_warm_contexts = n;
         }
     }
-    if (g_window2 && getenv("SPIKE_NOGUI") && !getenv("SPIKE_NOPRESENTTHREAD")) {
+    if (shared) {
+        bench_window = SDL_CreateWindow("Offscreen panels", 1024, 768, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+        int w = 0, h = 0;
+        if (!bench_window || !SDL_GetWindowSizeInPixels(bench_window, &w, &h) ||
+            w != 1024 || h != 768) return 2;
+        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
+        g_pt.ctx = SDL_GL_CreateContext(bench_window);
+        SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+        if (!g_pt.ctx || !SDL_GL_MakeCurrent(g_window, glcontext)) {
+            fprintf(stderr, "Shared offscreen GL context failed: %s\n", SDL_GetError());
+            return 2;
+        }
+    } else if (g_window2 && getenv("SPIKE_NOGUI") && !getenv("SPIKE_NOPRESENTTHREAD")) {
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
         ntasks = list_tasks(tasks, 256);
         g_pt.ctx = SDL_GL_CreateContext(g_window);
@@ -1404,7 +1660,16 @@ int main(int argc, char** argv) {
     Uint64 prev_fps_update = prev_frame_time;
     Uint64 prev_fps_frame = 0;
     const Uint64 frame_ticks = SDL_NS_PER_SECOND / FPS;
-    Uint64 frame = 0;
+    Uint64 frame = 0, bench_start = 0, window_start = 0;
+    bool measure_windows = bench_ticks && getenv("SPIKE_BENCH_WINDOWS");
+    const unsigned warm_ticks = stacked ? 3600 : 120;
+    bench_hash = bench_layout && getenv("SPIKE_BENCH_HASH");
+    bench_capture = bench_ticks && getenv("SPIKE_SHOTS") && getenv("SPIKE_SHOT_EVERY");
+    if (bench_capture && (bench_hash || atoi(getenv("SPIKE_SHOT_EVERY")) <= 0)) return 2;
+    if (bench_layout) {
+        fprintf(stderr, "Offscreen replay layout=%s hash=%d\n", bench_layout, bench_hash);
+    }
+    bench_capture |= bench_hash;
     double avg_frame_time = 0;
     int avg_frame_time_ct = 0;
 
@@ -1499,18 +1764,19 @@ int main(int argc, char** argv) {
 
         if (!ctremu.initialized) ctremu.pause = true;
 
-        SDL_GetWindowSizeInPixels(g_window, &ctremu.windowW, &ctremu.windowH);
+        if (!bench_layout && !stacked) SDL_GetWindowSizeInPixels(g_window, &ctremu.windowW, &ctremu.windowH);
         // the worker sets the rectangles itself on two panels
-        if (!g_window2) emulator_calc_viewports();
+        if (!g_window2 && !bench_layout && !stacked) emulator_calc_viewports();
 
         // spike: the worker owns the gl context, so only without the imgui pass
         if (ctremu.initialized && !gpu_worker_on() && getenv("SPIKE_NOGUI") &&
             !getenv("SPIKE_NOWORKER")) {
             if (g_pt.ctx && !g_pt.on) {
-                // the present thread takes the window surfaces; the renderer goes surfaceless
+                // The shared benchmark gives each thread its own offscreen surface.
                 SDL_GL_MakeCurrent(g_window, nullptr);
                 present_thread_start();
             }
+            if (bench_layout) gpu_gl_bench_mode(strstr(bench_layout, "exchange") != nullptr);
             gpu_worker_start(&ctremu.system.gpu, worker_bind, worker_present);
             if (getenv("SPIKE_PIN")) {
                 // the emulation core, as RG DS Core's session script keeps CPU 3 for it
@@ -1527,7 +1793,7 @@ int main(int argc, char** argv) {
         }
 
         bool menu_held = rgds_bridge_tick();
-        if (menu_held) gpu_worker_start_frame(&ctremu.system.gpu);
+        if (menu_held) gpu_worker_start_frame(&ctremu.system.gpu, false);
 
         // Linked programs can still require a blocking warm-up (renderer_gl.c).
         extern bool gpu_gl_warming(void);
@@ -1537,7 +1803,7 @@ int main(int argc, char** argv) {
             update_mic();
             update_cam();
 
-            gpu_worker_start_frame(&ctremu.system.gpu);
+            gpu_worker_start_frame(&ctremu.system.gpu, present_backlog());
             if (getenv("SPIKE_DUMP_AT")) {
                 int at = atoi(getenv("SPIKE_DUMP_AT"));
                 g_draw_dump = spike_frame >= at && spike_frame < at + 3;
@@ -1601,11 +1867,69 @@ int main(int argc, char** argv) {
 
         if (gpu_worker_on()) {
             gpu_worker_present(ctremu.windowW, ctremu.windowH);
+            // Finish reading spike_frame on the worker before the next input tick.
+            // Captures serialize the threads, so exclude them from throughput reports.
+            if (bench_capture) {
+                gpu_worker_sync(false);
+                bench_wait_present(false);
+            }
         } else {
             if (!ctremu.pause) spike_frame_done(ctremu.windowW, ctremu.windowH);
             SDL_GL_SwapWindow(g_window);
         }
 
+        if (bench_ticks && !ctremu.pause && !warming && !menu_held) {
+            if (!gpu_worker_on() || ctremu.fastforward) return 2;
+            if (stacked && frame % 600 == 0 && frame <= warm_ticks)
+                fprintf(stderr, "Stacked boot tick %llu\n", (unsigned long long)frame);
+            bool boundary = measure_windows && frame > warm_ticks && (frame - warm_ticks) % 60 == 0;
+            if (boundary || frame == warm_ticks || frame == warm_ticks + bench_ticks) {
+                // Include queued GPU work, not just time spent submitting it.
+                gpu_worker_sync(true);
+                bench_wait_present(true);
+                Uint64 now = SDL_GetTicksNS();
+                if (measure_windows) {
+                    if (boundary)
+                        spike_logf("CORE_WINDOW tick=%llu seconds=%.6f\n",
+                                   (unsigned long long)frame, (now - window_start) / 1e9);
+                    window_start = now;
+                    if (frame != warm_ticks && frame != warm_ticks + bench_ticks) continue;
+                }
+                double busy, present, wait;
+                int copies, wraps;
+                gpu_worker_stats(&busy, &present, &wait, &copies, &wraps);
+                int drawn = gpu_worker_drawn();
+                if (shared && bench_completed != drawn) {
+                    fprintf(stderr, "Presentation mismatch %d of %d\n", bench_completed, drawn);
+                    return 2;
+                }
+                bench_completed = 0;
+                if (frame == warm_ticks) {
+                    bench_start = now;
+                } else {
+                    double seconds = (now - bench_start) / 1e9;
+                    if (bench_capture) {
+                        spike_logf("CORE_CAPTURE ticks=%u drawn=%d\n", bench_ticks, drawn);
+                        break;
+                    }
+                    spike_logf("CORE_BENCH warm=%u ticks=%u seconds=%.6f hz=%.3f scale=%g "
+                               "output=%dx%d drawn=%d busy_ms=%.3f wait_ms=%.3f layout=%s game=%s\n",
+                               warm_ticks, bench_ticks, seconds, bench_ticks / seconds,
+                               render_scale(), ctremu.windowW, ctremu.windowH, drawn,
+                               busy / bench_ticks, wait / bench_ticks,
+                               stacked ? "stacked" : (bench_layout ? bench_layout : "single"),
+                               ctremu.romfilenoext);
+                    break;
+                }
+            }
+            continue;
+        }
+        // A bridge operation may take several refreshes. Do not reset the
+        // replay counters from the interactive statistics path during it.
+        if (bench_ticks && menu_held) {
+            SDL_Delay(16);
+            continue;
+        }
         Uint64 elapsed = SDL_GetTicksNS() - prev_fps_update;
         if (!ctremu.pause && elapsed >= SDL_NS_PER_SECOND / 2) {
             prev_fps_update = SDL_GetTicksNS();
@@ -1703,7 +2027,7 @@ int main(int argc, char** argv) {
         }
 
         if (ctremu.fastforward && !ctremu.pause && !warming) {
-            gpu_worker_start_frame(&ctremu.system.gpu);
+            gpu_worker_start_frame(&ctremu.system.gpu, false);
             while (SDL_GetTicksNS() - prev_frame_time < frame_ticks) {
                 Uint64 frame_start = SDL_GetTicksNS();
                 e3ds_run_frame(&ctremu.system);

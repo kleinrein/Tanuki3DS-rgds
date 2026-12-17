@@ -233,10 +233,10 @@ int gpu_worker_drawn();
 int gpu_worker_transfers();
 double gpu_worker_behind();
 double gpu_worker_maxgap();
-void gpu_worker_start(GPU* gpu, void (*bind)(bool), void (*present)(int, int));
+void gpu_worker_start(GPU* gpu, void (*bind)(bool), void (*present)(int, int, bool));
 void gpu_worker_stop();
 void gpu_worker_sync(bool finish);
-void gpu_worker_start_frame(GPU* gpu);
+void gpu_worker_start_frame(GPU* gpu, bool pending);
 void gpu_worker_present(int w, int h);
 void gpu_worker_stats(double* busy, double* present, double* wait, int* copies, int* wraps);
 

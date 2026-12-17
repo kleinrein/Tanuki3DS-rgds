@@ -118,6 +118,15 @@ typedef struct {
 
 extern EmulatorState ctremu;
 
+// The desktop configuration still uses integer VideoScale. The handheld
+// override is exact in quarters and never changes the desktop preference.
+extern int rgds_quarters;
+int rgds_scale_quarters(const char* value);
+bool rgds_change_scale(int quarters);
+static inline float render_scale(void) {
+    return rgds_quarters ? rgds_quarters * 0.25f : ctremu.videoscale;
+}
+
 void emulator_set_rom(const char* filename);
 
 void emulator_init();
