@@ -4,9 +4,12 @@
 #include "rgds_bridge.h"
 
 #include <SDL3/SDL.h>
+#include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
+#include <spawn.h>
 #include <time.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -14,10 +17,12 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "emulator.h"
 #include "savestate.h"
+#include "services/applets.h"
 #include "video/gpu.h"
 #include "video/renderer_gl.h"
 
@@ -32,6 +37,15 @@ static bool set_frame(const char* frame);
 extern const char* rgds_shader_file(int id);
 extern bool rgds_bezel_known(const char* slug);
 extern void rgds_bezel_draw(unsigned char* pixels, const char* slug, int sx, int sy, int sw, int sh);
+
+typedef struct {
+    const char* path;
+    u8* mapping;
+    u8* staging;
+    u32 seen;
+    GLuint tex[2];
+    bool have_picture;
+} Overlay;
 
 static struct {
     bool on, held, autosave;
@@ -77,13 +91,13 @@ static struct {
     double hud_fps, fps_shown;
     int fps_frames;
     Uint64 fps_at;
-    const char* overlay_path;
-    u8* overlay;
-    u32 seen;
-    u8* staging;
-    GLuint tex[2], prog;
+    Overlay menu, keyboard;
+    const char* keyboard_app;
+    char keyboard_dir[64], keyboard_frame[96], keyboard_reply[96];
+    pid_t keyboard_pid;
+    atomic_bool keyboard_visible, keyboard_redraw;
+    GLuint prog;
     GLint use_tex, tint;
-    bool have_picture;
 } g;
 
 #define PANEL_BYTES (640 * 480 * 4)
@@ -116,7 +130,8 @@ void rgds_bridge_start() {
     if (v) snprintf(g.autostate, sizeof g.autostate, "%s", v);
     v = getenv("RGDS_AUTOSAVE");
     g.autosave = !v || strcmp(v, "0");
-    g.overlay_path = getenv("RGDS_OVERLAY_FILE");
+    g.menu.path = getenv("RGDS_OVERLAY_FILE");
+    g.keyboard_app = getenv("RGDS_GAME_KEYBOARD");
     v = getenv("RGDS_VOLUME_DATA");
     if (v) {
         snprintf(g.volume_ini, sizeof g.volume_ini, "%s/volume.ini", v);
@@ -157,7 +172,7 @@ static bool set_frame(const char* frame) {
 bool rgds_bridge_plane_ok(void) {
     return g.on && atomic_load(&g.fit) == 2 && !atomic_load(&g.second) &&
            !atomic_load(&g.shader) && !atomic_load(&g.bar) && !g.lid[0] &&
-           !atomic_load(&g.show) && !atomic_load(&g.fps_on) &&
+           !atomic_load(&g.show) && !atomic_load(&g.keyboard_visible) && !atomic_load(&g.fps_on) &&
            !ctremu.fastforward && SDL_GetTicksNS() >= atomic_load(&g.volume_until) &&
            (!atomic_load(&g.capture_wanted) || getenv("TRACE_TOP"));
 }
@@ -434,10 +449,11 @@ void rgds_crash_note(const char* what, void* addr, void* pc, void* lr) {
     close(fd);
 }
 
-// The menu and the HUD change on their own, whatever the game does.
+// The menu, system keyboard and HUD can change even with a still guest image.
 bool rgds_bridge_wants_present() {
     if (!g.on) return true;
-    if (atomic_load(&g.show) || atomic_load(&g.capture_wanted)) return true;
+    if (atomic_load(&g.show) || atomic_load(&g.capture_wanted) || atomic_load(&g.keyboard_visible) ||
+        atomic_load(&g.keyboard_redraw)) return true;
     // the bar until it has gone; the counter and the badge go along with the game's own pictures,
     // or they would take the time those need
     Uint64 now = SDL_GetTicksNS();
@@ -656,6 +672,126 @@ static void poll_files() {
     if (!access(g.capture, F_OK)) atomic_store(&g.capture_wanted, true);
 }
 
+static void keyboard_hide() {
+    if (atomic_exchange(&g.keyboard_visible, false)) atomic_store(&g.keyboard_redraw, true);
+}
+
+static void keyboard_stop() {
+    keyboard_hide();
+    if (g.keyboard_pid > 0) {
+        kill(g.keyboard_pid, SIGKILL);
+        while (waitpid(g.keyboard_pid, nullptr, 0) < 0 && errno == EINTR) {}
+        g.keyboard_pid = 0;
+    }
+}
+
+void rgds_bridge_shutdown() {
+    keyboard_stop();
+    if (*g.keyboard_dir) {
+        unlink(g.keyboard_frame);
+        unlink(g.keyboard_reply);
+        rmdir(g.keyboard_dir);
+    }
+}
+
+static bool keyboard_start() {
+    const char* data = getenv("RGDS_VOLUME_DATA");
+    if (!data || !*data) return false;
+    char launcher[512];
+    int length = snprintf(launcher, sizeof launcher, "%s/bin/rgds-launcher", g.keyboard_app);
+    if (length < 0 || (size_t) length >= sizeof launcher) return false;
+
+    if (!g.keyboard.path) {
+        snprintf(g.keyboard_dir, sizeof g.keyboard_dir, "/dev/shm/rgds-swkbd-XXXXXX");
+        if (!mkdtemp(g.keyboard_dir)) {
+            g.keyboard_dir[0] = '\0';
+            return false;
+        }
+        snprintf(g.keyboard_frame, sizeof g.keyboard_frame, "%s/frame", g.keyboard_dir);
+        snprintf(g.keyboard_reply, sizeof g.keyboard_reply, "%s/reply", g.keyboard_dir);
+        g.keyboard.path = g.keyboard_frame;
+    }
+
+    // The helper may have been stopped when the shared game menu took focus.
+    // Hide any old frame before a new helper attaches to the same mapping.
+    int frame = open(g.keyboard_frame, O_WRONLY | O_CLOEXEC);
+    if (frame >= 0) {
+        const u32 hidden = 0;
+        bool reset = pwrite(frame, &hidden, sizeof hidden, 4 * sizeof(u32)) == sizeof hidden;
+        close(frame);
+        if (!reset) return false;
+    }
+    unlink(g.keyboard_reply);
+
+    const SwkbdState* request = swkbd_state(&ctremu.system);
+    unsigned limit = request->max_text_len && request->max_text_len < 256 ? request->max_text_len : 256;
+    int validation = request->valid_input >= 0 && request->valid_input <= 4 ? request->valid_input : 0;
+    char max_text[12], rule[12], parent[24];
+    snprintf(max_text, sizeof max_text, "%u", limit);
+    snprintf(rule, sizeof rule, "%d", validation);
+    snprintf(parent, sizeof parent, "%ld", (long) getpid());
+    char* arguments[] = {launcher, "--game-keyboard", g.keyboard_frame, g.keyboard_reply, max_text, rule,
+                         request->password_mode ? "1" : "0", parent, "--game-core", "rgds-play", "--game-system",
+                         "3ds", "--app", (char*) g.keyboard_app, "--data", (char*) data, nullptr};
+
+    // The launcher uses the system's SDL2 and graphics libraries.
+    size_t count = 0;
+    while (environ[count]) count++;
+    char** child_env = malloc((count + 1) * sizeof(*child_env));
+    if (!child_env) return false;
+    size_t next = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (strncmp(environ[i], "LD_LIBRARY_PATH=", sizeof("LD_LIBRARY_PATH=") - 1)) child_env[next++] = environ[i];
+    }
+    child_env[next] = nullptr;
+    int result = posix_spawn(&g.keyboard_pid, launcher, nullptr, nullptr, arguments, child_env);
+    free(child_env);
+    if (result) {
+        g.keyboard_pid = 0;
+        fprintf(stderr, "rgds keyboard: could not start system keyboard: %s\n", strerror(result));
+        return false;
+    }
+    fprintf(stderr, "rgds keyboard: opened system keyboard\n");
+    atomic_store(&g.keyboard_visible, true);
+    return true;
+}
+
+static bool keyboard_tick(bool menu_open) {
+    if (!g.keyboard_app || !*g.keyboard_app) return false;
+    if (g.keyboard_pid && (menu_open || !ctremu.needs_swkbd)) {
+        keyboard_stop();
+        if (ctremu.needs_swkbd) swkbd_cancel(&ctremu.system);
+    }
+    if (menu_open || !ctremu.needs_swkbd) return false;
+    if (!g.keyboard_pid && !keyboard_start()) {
+        swkbd_cancel(&ctremu.system);
+        return false;
+    }
+
+    int status = 0;
+    pid_t child = waitpid(g.keyboard_pid, &status, WNOHANG);
+    if (!child || (child < 0 && errno == EINTR)) return true;
+    g.keyboard_pid = 0;
+    keyboard_hide();
+    FILE* reply = child > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 ? fopen(g.keyboard_reply, "rb") : nullptr;
+    char text[257];
+    if (reply) {
+        size_t bytes = fread(text, 1, sizeof text - 1, reply);
+        bool complete = fgetc(reply) == EOF && !ferror(reply);
+        fclose(reply);
+        unlink(g.keyboard_reply);
+        if (complete) {
+            text[bytes] = '\0';
+            swkbd_resp(&ctremu.system, text);
+            fprintf(stderr, "rgds keyboard: submitted text\n");
+            return true;
+        }
+    }
+    swkbd_cancel(&ctremu.system);
+    fprintf(stderr, "rgds keyboard: cancelled\n");
+    return true;
+}
+
 bool rgds_bridge_tick() {
     if (!g.on || !ctremu.initialized || !gpu_worker_on()) return false;
     if (g.job) {
@@ -669,12 +805,13 @@ bool rgds_bridge_tick() {
         atomic_store(&g.show, blocked);
         rgds_audio_hold(blocked);
     }
+    bool keyboard_held = keyboard_tick(blocked);
     Uint64 now = SDL_GetTicksNS();
     if (now - g.poll_at >= 25 * SDL_NS_PER_MS) {
         g.poll_at = now;
         poll_files();
     }
-    return g.held || g.job;
+    return g.held || g.job || keyboard_held;
 }
 
 static void write_capture(int panel) {
@@ -720,10 +857,10 @@ static GLuint compile_part(GLenum type, const char* src) {
     return sh;
 }
 
-static bool overlay_ready() {
-    if (g.overlay) return true;
-    if (!g.overlay_path) return false;
-    int fd = open(g.overlay_path, O_RDWR | O_CLOEXEC);
+static bool overlay_ready(Overlay* layer) {
+    if (layer->mapping) return true;
+    if (!layer->path) return false;
+    int fd = open(layer->path, O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
     if (fstat(fd, &st) || st.st_size != OVERLAY_BYTES) {
@@ -733,30 +870,44 @@ static bool overlay_ready() {
     void* m = mmap(nullptr, OVERLAY_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return false;
-    g.overlay = m;
-    g.staging = malloc(PANEL_BYTES * 2);
+    layer->staging = malloc(PANEL_BYTES * 2);
+    if (!layer->staging) {
+        munmap(m, OVERLAY_BYTES);
+        return false;
+    }
+    layer->mapping = m;
+    glGenTextures(2, layer->tex);
+    for (int i = 0; i < 2; i++) {
+        glBindTexture(GL_TEXTURE_2D, layer->tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 640, 480, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
     return true;
 }
 
-static bool overlay_refresh() {
-    if (!overlay_ready()) return false;
-    u32* h = (u32*) g.overlay;
+static bool overlay_refresh(Overlay* layer) {
+    if (!overlay_ready(layer)) return false;
+    u32* h = (u32*) layer->mapping;
     if (h[0] != 0x52474453 || h[1] != 640 || h[2] != 480) return false;
     u32 seq = __atomic_load_n(&h[3], __ATOMIC_ACQUIRE);
-    if (!__atomic_load_n(&h[4], __ATOMIC_ACQUIRE)) return false;
-    if (!seq || (seq & 1)) return g.have_picture;
-    if (seq != g.seen || !g.have_picture) {
+    if (!__atomic_load_n(&h[4], __ATOMIC_ACQUIRE)) return layer->have_picture = false;
+    if (!seq || (seq & 1)) return layer->have_picture;
+    if (seq != layer->seen || !layer->have_picture) {
         u32 slot = __atomic_load_n(&h[5], __ATOMIC_ACQUIRE);
         if (slot > 1) return false;
-        memcpy(g.staging, g.overlay + OVERLAY_HEAD + slot * PANEL_BYTES * 2, PANEL_BYTES * 2);
-        if (__atomic_load_n(&h[3], __ATOMIC_ACQUIRE) != seq) return g.have_picture;
+        memcpy(layer->staging, layer->mapping + OVERLAY_HEAD + slot * PANEL_BYTES * 2, PANEL_BYTES * 2);
+        if (__atomic_load_n(&h[3], __ATOMIC_ACQUIRE) != seq) return layer->have_picture;
         for (int i = 0; i < 2; i++) {
-            glBindTexture(GL_TEXTURE_2D, g.tex[i]);
+            glBindTexture(GL_TEXTURE_2D, layer->tex[i]);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 640, 480, GL_RGBA, GL_UNSIGNED_BYTE,
-                            g.staging + i * PANEL_BYTES);
+                            layer->staging + i * PANEL_BYTES);
         }
-        g.seen = seq;
-        g.have_picture = true;
+        layer->seen = seq;
+        layer->have_picture = true;
     }
     return true;
 }
@@ -789,16 +940,6 @@ static void overlay_program() {
         g.tint = glGetUniformLocation(g.prog, "tint");
         glUseProgram(g.prog);
         glUniform1i(glGetUniformLocation(g.prog, "menu"), 0);
-        glGenTextures(2, g.tex);
-        for (int i = 0; i < 2; i++) {
-            glBindTexture(GL_TEXTURE_2D, g.tex[i]);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 640, 480, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        }
     }
 }
 
@@ -889,7 +1030,10 @@ void rgds_bridge_panel(int panel) {
         }
     }
     bool show = atomic_load(&g.show);
-    if (!show) g.have_picture = false;
+    bool keyboard = !show && atomic_load(&g.keyboard_visible);
+    if (!show) g.menu.have_picture = false;
+    if (!keyboard) g.keyboard.have_picture = false;
+    if (!keyboard && panel == 1) atomic_store(&g.keyboard_redraw, false);
 
     // frames shown per second, for the counter
     Uint64 now = SDL_GetTicksNS();
@@ -905,11 +1049,13 @@ void rgds_bridge_panel(int panel) {
     int hud_fast = ctremu.fastforward && !show;
     double hud_fps = atomic_load(&g.fps_on) && !show ? g.fps_shown : -1;
     bool hud = panel == 0 && (hud_volume >= 0 || hud_fast || hud_fps >= 0);
-    if (!show && !hud) return;
+    if (!show && !hud && !(keyboard && panel == 1)) return;
 
     overlay_program();
     glActiveTexture(GL_TEXTURE0);
-    bool picture = show && (panel == 0 ? overlay_refresh() : g.have_picture);
+    Overlay* layer = show ? &g.menu : &g.keyboard;
+    bool picture = show ? (panel == 0 ? overlay_refresh(layer) : layer->have_picture)
+                        : keyboard && panel == 1 && overlay_refresh(layer);
     glUseProgram(g.prog);
     glViewport(0, 0, panel_w, panel_h);
     glEnable(GL_BLEND);
@@ -922,10 +1068,10 @@ void rgds_bridge_panel(int panel) {
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     if (picture) {
-        glBindTexture(GL_TEXTURE_2D, g.tex[panel]);
+        glBindTexture(GL_TEXTURE_2D, layer->tex[panel]);
         glUniform1i(g.use_tex, 1);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        if (panel == 1) __atomic_store_n(&((u32*) g.overlay)[6], g.seen, __ATOMIC_RELEASE);
+        if (panel == 1) __atomic_store_n(&((u32*) layer->mapping)[6], layer->seen, __ATOMIC_RELEASE);
     }
     if (hud) {
         if (!g.hud_tex) {

@@ -13,6 +13,7 @@ typedef struct _3DS E3DS;
 #define SWKBD_MAX_CALLBACK_MSG_LEN 256
 
 enum {
+    SWKBD_NONE = -1,
     SWKBD_D0_CLICK,
     SWKBD_D1_CLICK0,
     SWKBD_D1_CLICK1,
@@ -64,6 +65,8 @@ typedef struct {
 } SwkbdState;
 
 void swkbd_run(E3DS* s, u32 paramsvaddr, u32 shmemvaddr);
+const SwkbdState* swkbd_state(E3DS* s);
 void swkbd_resp(E3DS* s, char* text);
+void swkbd_cancel(E3DS* s);
 
 #endif

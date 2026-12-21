@@ -6,6 +6,7 @@
 #include "emulator.h"
 
 void rgds_bridge_start();
+void rgds_bridge_shutdown();
 bool rgds_bridge_on();
 // Between frames, on the emulation thread: commands, saves and loads. True while
 // the shared menu is up: the game holds still and the frames go on.

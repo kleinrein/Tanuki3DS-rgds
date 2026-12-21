@@ -168,6 +168,7 @@ void emulator_set_rom(const char* filename) {
 }
 
 bool emulator_reset() {
+    ctremu.needs_swkbd = false;
     if (ctremu.initialized) {
         e3ds_destroy(&ctremu.system);
         ctremu.initialized = false;

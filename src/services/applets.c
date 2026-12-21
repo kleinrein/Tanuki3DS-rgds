@@ -12,39 +12,34 @@ void swkbd_run(E3DS* s, u32 paramsvaddr, u32 shmemvaddr) {
     ctremu.needs_swkbd = true;
 }
 
-void swkbd_resp(E3DS* s, char* text) {
-    linfo("got response text: %s", text);
+const SwkbdState* swkbd_state(E3DS* s) {
+    return PTR(s->services.apt.swkbd.paramsvaddr);
+}
+
+static void swkbd_finish(E3DS* s, int result, char* text) {
     ctremu.needs_swkbd = false;
-
-    SwkbdState* in = PTR(s->services.apt.swkbd.paramsvaddr);
     SwkbdState* out = (SwkbdState*) &s->services.apt.nextparam.param;
-
     memset(out, 0, sizeof *out);
-
-    // set result to the confirm button
-    int result = 0;
-    switch (in->num_buttons_m1 + 1) {
-        case 1:
-            result = SWKBD_D0_CLICK;
-            break;
-        case 2:
-            result = SWKBD_D1_CLICK1;
-            break;
-        case 3:
-            result = SWKBD_D2_CLICK2;
-            break;
-    }
-
     out->result = result;
-
-    u16* outtxt = PTR(s->services.apt.swkbd.shmemvaddr);
-
-    out->text_offset = 0;
-    out->text_length = convert_to_utf16(outtxt, 1024, text);
-
+    if (text) {
+        u16* outtxt = PTR(s->services.apt.swkbd.shmemvaddr);
+        out->text_length = convert_to_utf16(outtxt, 1024, text);
+    }
     s->services.apt.nextparam.appid = APPID_SWKBD;
     s->services.apt.nextparam.cmd = APTCMD_WAKEUP;
     s->services.apt.nextparam.kobj = nullptr;
     s->services.apt.nextparam.paramsize = sizeof(SwkbdState);
     event_signal(s, &s->services.apt.resume_event);
+}
+
+void swkbd_resp(E3DS* s, char* text) {
+    int buttons = swkbd_state(s)->num_buttons_m1;
+    int result = buttons == 2 ? SWKBD_D2_CLICK2 : buttons == 1 ? SWKBD_D1_CLICK1 : SWKBD_D0_CLICK;
+    swkbd_finish(s, result, text);
+}
+
+void swkbd_cancel(E3DS* s) {
+    int buttons = swkbd_state(s)->num_buttons_m1;
+    int result = buttons == 2 ? SWKBD_D2_CLICK0 : buttons == 1 ? SWKBD_D1_CLICK0 : SWKBD_NONE;
+    swkbd_finish(s, result, nullptr);
 }

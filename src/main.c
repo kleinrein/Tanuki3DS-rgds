@@ -2117,6 +2117,7 @@ int main(int argc, char** argv) {
         prev_frame_time = SDL_GetTicksNS();
     }
 
+    rgds_bridge_shutdown();
     if (getenv("SPIKE_PROF_FROM")) {
         fprintf(stderr, "spike slow frames %d\n", spike_slow_frames);
         spike_prof_dump();
